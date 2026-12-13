@@ -1,41 +1,38 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+
 import os
 import re
 import sys
-import json
+import tty
 import time
 import glob
+import json
 import math
 import wave
-import select
 import signal
 import shutil
 import struct
+import select
 import termios
-import tty
 import tempfile
 import argparse
 import threading
 import subprocess
 from datetime import datetime
 
-try:
-    from rich.console import Console, Group
-    from rich.panel import Panel
-    from rich.table import Table
-    from rich.text import Text
-    from rich.live import Live
-    from rich import box
-except ImportError:
-    print("Ошибка: не установлена библиотека 'rich'.")
-    print("Установите её командой: su -c 'apt-get update && apt-get install -y python3-module-rich'")
-    sys.exit(1)
+from rich.console import Console, Group
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+from rich.live import Live
+from rich import box
 
 console = Console()
 
 mic_peak_pct = 0
 stop_audio_thread = False
-last_sweep_result = None
+last_sweep_report = None
 
 SAMPLE_RATE = 48000
 SWEEP_DURATION = 5.0
@@ -47,26 +44,39 @@ BANDS = [
     ("4–8 кГц (Высокие / шипение АЦП)", 4000, 8000),
 ]
 
+VOICE_FILTER_CONF = os.path.expanduser("~/.config/pipewire/pipewire.conf.d/99-voice-filter.conf")
 
 def handle_sigint(signum, frame):
     global stop_audio_thread
     stop_audio_thread = True
     console.print("\n[cyan]Завершение работы.[/cyan]")
-    os._exit(0)
-
+    sys.exit(0)
 
 signal.signal(signal.SIGINT, handle_sigint)
 
+def run_cmd(cmd, timeout=3):
+    try:
+        res = subprocess.run(cmd, shell=True, text=True, capture_output=True, timeout=timeout)
+        return res.stdout.strip()
+    except Exception:
+        return ""
+
+def has_tool(name):
+    return shutil.which(name) is not None
+
+def restart_pipewire_stack():
+    run_cmd("systemctl --user reset-failed pipewire.service pipewire-pulse.service wireplumber.service 2>/dev/null")
+    run_cmd("systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service")
 
 def read_single_key(prompt_text="", allowed=None):
-    """Мгновенно считывает одно нажатие клавиши без Enter."""
     if prompt_text:
         console.print(prompt_text, end="")
         sys.stdout.flush()
 
     if not sys.stdin.isatty():
-        val = sys.stdin.readline().strip().lower()
-        return val[:1] if val else "\n"
+        line = sys.stdin.readline()
+        console.print()
+        return line.strip().lower()[:1] if line else "q"
 
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
@@ -74,201 +84,383 @@ def read_single_key(prompt_text="", allowed=None):
         tty.setcbreak(fd)
         while True:
             ch = sys.stdin.read(1)
-            if not ch:
-                continue
+            if ch == "\x03":
+                raise KeyboardInterrupt
             if ch == "\x1b":
-                if select.select([sys.stdin], [], [], 0.05)[0]:
-                    sys.stdin.read(2)
                 continue
-            low = ch.lower()
-            if allowed is None or low in allowed:
-                console.print("")
-                return low
+            ch_low = ch.lower()
+            if allowed is None or ch_low in allowed:
+                if ch not in ("\r", "\n"):
+                    console.print(ch)
+                else:
+                    console.print()
+                return ch_low
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
-
-def wait_action(prompt_text="\n[bold cyan]\\[m / Enter][/bold cyan] На главный экран  |  [bold cyan]\\[j][/bold cyan] Сохранить отчет  |  [bold cyan]\\[q][/bold cyan] Выход: ", allow_repeat=False):
-    allowed = {"\r", "\n", "q", "й", "0", "m", "ь", "j", "о"}
+def wait_action(prompt_text=None, allow_repeat=False):
+    if prompt_text is None:
+        prompt_text = (
+            r"\n[bold cyan]\[m / Enter][/bold cyan] На главный экран  |  "
+            r"[bold cyan]\[j][/bold cyan] Сохранить отчет  |  "
+            r"[bold cyan]\[q][/bold cyan] Выход: "
+        )
+    allowed = {"m", "ь", "q", "й", "j", "о", "\r", "\n"}
     if allow_repeat:
         allowed.update({"r", "к"})
-    while True:
-        ch = read_single_key(prompt_text, allowed=allowed)
-        if ch in ("q", "й", "0"):
-            console.print("[cyan]Завершение работы.[/cyan]")
-            sys.exit(0)
-        if ch in ("j", "о"):
-            export_diagnostic_file()
+    ch = read_single_key(prompt_text, allowed=allowed)
+    if ch in ("q", "й"):
+        return "quit"
+    if allow_repeat and ch in ("r", "к"):
+        return "repeat"
+    if ch in ("j", "о"):
+        return "json"
+    return "menu"
+
+def get_mic_volume_pct():
+    if has_tool("wpctl"):
+        out = run_cmd("wpctl get-volume @DEFAULT_AUDIO_SOURCE@")
+        m = re.search(r"Volume:\s*([\d.]+)", out)
+        if m:
+            return int(round(float(m.group(1)) * 100))
+    if has_tool("pactl"):
+        out = run_cmd("pactl get-source-volume @DEFAULT_SOURCE@")
+        m = re.search(r"(\d+)%", out)
+        if m:
+            return int(m.group(1))
+    return None
+
+def set_mic_volume_pct(pct):
+    pct = max(5, min(100, int(pct)))
+    if has_tool("wpctl"):
+        run_cmd(f"wpctl set-volume @DEFAULT_AUDIO_SOURCE@ {pct / 100.0:.2f}")
+    elif has_tool("pactl"):
+        run_cmd(f"pactl set-source-volume @DEFAULT_SOURCE@ {pct}%")
+    return pct
+
+def reset_all_alsa_boosts(preserve_mic_vol=True):
+    saved_vol = get_mic_volume_pct() if preserve_mic_vol else None
+    cards_out = run_cmd("cat /proc/asound/cards")
+    card_ids = re.findall(r"^\s*(\d+)\s+\[", cards_out, re.M)
+    reset_count = 0
+    for cid in card_ids:
+        amixer_out = run_cmd(f"amixer -c {cid} contents")
+        boost_blocks = re.findall(r"name='([^']*Boost[^']*)'.*?values=([\d,]+)", amixer_out, re.S)
+        for bname, vals in boost_blocks:
+            v_list = [x for x in vals.split(",") if x.strip().isdigit()]
+            zero_str = ",".join(["0"] * max(1, len(v_list)))
+            run_cmd(f"amixer -c {cid} cset name='{bname}' {zero_str}")
+            reset_count += 1
+    if preserve_mic_vol and saved_vol is not None:
+        set_mic_volume_pct(saved_vol)
+    return reset_count
+
+def detect_internal_mic():
+    if has_tool("wpctl"):
+        out = run_cmd("wpctl inspect @DEFAULT_AUDIO_SOURCE@")
+        if re.search(r"(internal|dmic|Built-in|Встроенное|pci)", out, re.I):
+            return True
+    if has_tool("pactl"):
+        default_src = run_cmd("pactl get-default-source")
+        if re.search(r"(internal|dmic|pci|analog-stereo)", default_src, re.I):
+            return True
+    return False
+
+def find_ladspa_plugins():
+    search_dirs = ["/usr/lib64/ladspa", "/usr/lib/ladspa", "/usr/local/lib64/ladspa", "/usr/local/lib/ladspa"]
+    found = {"deepfilter": None, "rnnoise": None}
+    for d in search_dirs:
+        if not os.path.isdir(d):
             continue
-        if allow_repeat and ch in ("r", "к"):
-            return "repeat"
-        return "menu"
+        df = os.path.join(d, "libdeep_filter_ladspa.so")
+        rn = os.path.join(d, "librnnoise_ladspa.so")
+        if os.path.isfile(df) and not found["deepfilter"]:
+            found["deepfilter"] = df
+        if os.path.isfile(rn) and not found["rnnoise"]:
+            found["rnnoise"] = rn
+    return found
 
+def is_denoise_enabled():
+    return os.path.isfile(VOICE_FILTER_CONF)
 
-def run_cmd(cmd):
+def get_denoise_status_label():
+    if not is_denoise_enabled():
+        return "[dim]Выкл[/dim]"
     try:
-        res = subprocess.run(cmd, shell=True, text=True, capture_output=True, timeout=3)
-        return res.stdout.strip()
+        with open(VOICE_FILTER_CONF, "r") as f:
+            txt = f.read()
+        if "DeepFilterNet" in txt:
+            return "[bold green]Вкл (DeepFilterNet)[/bold green]"
+        if "RNNoise" in txt:
+            return "[bold green]Вкл (RNNoise)[/bold green]"
+        return "[bold green]Вкл (Builtin EQ)[/bold green]"
     except Exception:
-        return ""
+        return "[green]Вкл[/green]"
 
+def toggle_denoise(interactive=True):
+    if interactive:
+        console.clear()
 
-def read_sysfs_file(path):
-    try:
-        if os.path.exists(path):
-            with open(path, "r", errors="ignore") as f:
-                return f.read().strip()
-    except Exception:
-        pass
-    return ""
+    if is_denoise_enabled():
+        os.remove(VOICE_FILTER_CONF)
+        restart_pipewire_stack()
+        time.sleep(0.5)
+        console.print(Panel(
+            "[bold yellow]Шумоподавление (Clean Mic) отключено.[/bold yellow]\n"
+            "Конфиг [cyan]99-voice-filter.conf[/cyan] удален, активен стандартный микрофон.",
+            border_style="yellow"
+        ))
+        return
 
+    plugins = find_ladspa_plugins()
+    if not plugins["deepfilter"] and not plugins["rnnoise"] and interactive:
+        console.print("[yellow]Нейросетевые LADSPA-плагины (DeepFilterNet / RNNoise) не найдены в системе.[/yellow]")
+        if has_tool("apt-get"):
+            ch = read_single_key(
+                r"Установить [cyan]ladspa-deepfilternet-plugins[/cyan] через 'su -'? [bold cyan]\[y / n][/bold cyan]: ",
+                allowed={"y", "н", "n", "т", "\r", "\n"}
+            )
+            if ch in ("y", "н"):
+                os.system("su - -c 'apt-get update && apt-get install -y ladspa-deepfilternet-plugins'")
+                plugins = find_ladspa_plugins()
 
-def sanitize_filename_part(text, max_len=36):
-    if not text:
-        return "unknown"
-    cleaned = re.sub(r"[^a-zA-Zа-яА-ЯёЁ0-9._-]+", "_", text.strip())
-    cleaned = re.sub(r"_+", "_", cleaned).strip("_.-")
-    return cleaned[:max_len] if cleaned else "unknown"
+    os.makedirs(os.path.dirname(VOICE_FILTER_CONF), exist_ok=True)
 
-
-def get_system_hw_info():
-    """Собирает данные об ОС, материнской плате, звуковых устройствах и их PCI/USB ID."""
-    os_name = "Linux"
-    os_id = "linux"
-    os_ver = ""
-    if os.path.exists("/etc/os-release"):
-        os_rel = read_sysfs_file("/etc/os-release")
-        m_pretty = re.search(r'^PRETTY_NAME="?(.*?)"?$', os_rel, re.M)
-        m_id = re.search(r'^ID="?(.*?)"?$', os_rel, re.M)
-        m_ver = re.search(r'^VERSION_ID="?(.*?)"?$', os_rel, re.M)
-        if m_pretty:
-            os_name = m_pretty.group(1)
-        if m_id:
-            os_id = m_id.group(1)
-        if m_ver:
-            os_ver = m_ver.group(1)
-
-    kernel = run_cmd("uname -r")
-
-    board_vendor = read_sysfs_file("/sys/class/dmi/id/board_vendor")
-    board_name = read_sysfs_file("/sys/class/dmi/id/board_name")
-    product_name = read_sysfs_file("/sys/class/dmi/id/product_name")
-    sys_vendor = read_sysfs_file("/sys/class/dmi/id/sys_vendor")
-
-    if board_name and board_name.lower() not in ("default string", "to be filled by o.e.m.", "none", "not specified"):
-        mobo_full = f"{board_vendor} {board_name}".strip()
-        mobo_short = board_name
-    elif product_name and product_name.lower() not in ("default string", "to be filled by o.e.m.", "none"):
-        mobo_full = f"{sys_vendor} {product_name}".strip()
-        mobo_short = product_name
+    if plugins["deepfilter"]:
+        engine_name = "DeepFilterNet"
+        plugin_node = f"""                    {{
+                        type   = ladspa
+                        name   = deepfilter
+                        plugin = {plugins["deepfilter"]}
+                        label  = deep_filter_mono
+                        control = {{
+                            "Attenuation Limit (dB)" = 80.0
+                            "Post Filter Beta"       = 0.02
+                        }}
+                    }}"""
+        link_str = '{ output = "hp_filter:Out" input = "deepfilter:Audio In" }'
+        out_str = '[ "deepfilter:Audio Out" ]'
+        hp_freq = "120.0"
+    elif plugins["rnnoise"]:
+        engine_name = "RNNoise"
+        plugin_node = f"""                    {{
+                        type   = ladspa
+                        name   = rnnoise
+                        plugin = {plugins["rnnoise"]}
+                        label  = noise_suppressor_mono
+                        control = {{
+                            "VAD Threshold (%)" = 50.0
+                        }}
+                    }}"""
+        link_str = '{ output = "hp_filter:Out" input = "rnnoise:Input" }'
+        out_str = '[ "rnnoise:Output" ]'
+        hp_freq = "120.0"
     else:
-        mobo_full = "Unknown Motherboard"
-        mobo_short = "unknown_board"
+        engine_name = "Builtin EQ"
+        plugin_node = """                    {
+                        type   = builtin
+                        name   = lp_filter
+                        label  = bq_lowpass
+                        control = { "Freq" = 7500.0 "Q" = 0.7 }
+                    }"""
+        link_str = '{ output = "hp_filter:Out" input = "lp_filter:In" }'
+        out_str = '[ "lp_filter:Out" ]'
+        hp_freq = "130.0"
 
-    # Фильтруем только реальные аудиоконтроллеры (класс [0401] / [0403] или слово Audio/Sound, исключая IPU/Video)
-    audio_devices = []
-    lspci_out = run_cmd("lspci -nn")
-    for line in lspci_out.splitlines():
-        if not re.search(r"\[(0401|0403)\]|audio|sound", line, re.I):
-            continue
-        if re.search(r"\[0480\]|ipu|imaging|camera|video", line, re.I) and not re.search(r"audio|sound", line, re.I):
-            continue
-        id_m = re.search(r"\[([0-9a-fA-F]{4}:[0-9a-fA-F]{4})\](?!.*\[)", line)
-        dev_id = id_m.group(1) if id_m else ""
-        desc_clean = re.sub(r"^[0-9a-fA-F:.]+\s+[^:]+:\s*", "", line)
-        desc_clean = re.sub(r"\s*\[[0-9a-fA-F]{4}:[0-9a-fA-F]{4}\].*$", "", desc_clean).strip()
-        audio_devices.append({
-            "bus": "PCI",
-            "id": dev_id,
-            "name": desc_clean
-        })
+    conf_body = f"""context.modules = [
+    {{   name = libpipewire-module-filter-chain
+        args = {{
+            node.description = "Clean Mic ({engine_name})"
+            media.name       = "Clean Mic ({engine_name})"
+            filter.graph = {{
+                nodes = [
+                    {{
+                        type   = builtin
+                        name   = hp_filter
+                        label  = bq_highpass
+                        control = {{ "Freq" = {hp_freq} "Q" = 0.7 }}
+                    }}
+{plugin_node}
+                ]
+                links = [
+                    {link_str}
+                ]
+                inputs  = [ "hp_filter:In" ]
+                outputs = {out_str}
+            }}
+            capture.props = {{
+                node.name      = "capture.voice_filter_in"
+                node.passive   = true
+                audio.rate     = 48000
+                audio.channels = 1
+            }}
+            playback.props = {{
+                node.name          = "Clean_Mic_Source"
+                node.description   = "Clean Mic ({engine_name})"
+                media.class        = "Audio/Source"
+                node.virtual       = false
+                device.icon-name   = "audio-input-microphone"
+                priority.session   = 2000
+                audio.rate         = 48000
+                audio.channels     = 1
+            }}
+        }}
+    }}
+]
+"""
+    with open(VOICE_FILTER_CONF, "w") as f:
+        f.write(conf_body)
 
-    alsa_cards = []
-    for card_dir in sorted(glob.glob("/sys/class/sound/card*")):
-        cname = os.path.basename(card_dir)
-        cid_text = read_sysfs_file(os.path.join(card_dir, "id"))
-        modalias = read_sysfs_file(os.path.join(card_dir, "device/modalias"))
-        hw_id = ""
-        m_pci = re.search(r"pci:v0000([0-9A-Fa-f]{4})d0000([0-9A-Fa-f]{4})", modalias)
-        m_usb = re.search(r"usb:v([0-9A-Fa-f]{4})p([0-9A-Fa-f]{4})", modalias)
-        if m_pci:
-            hw_id = f"{m_pci.group(1).lower()}:{m_pci.group(2).lower()}"
-        elif m_usb:
-            hw_id = f"{m_usb.group(1).lower()}:{m_usb.group(2).lower()}"
-        alsa_cards.append({
-            "card": cname,
-            "alsa_id": cid_text,
-            "device_id": hw_id,
-            "modalias": modalias
-        })
+    restart_pipewire_stack()
+    time.sleep(1.0)
+    set_mic_volume_pct(65)
+
+    console.print(Panel(
+        f"[bold green]✔ Шумоподавление активировано ({engine_name})![/bold green]\n"
+        f"• Создан виртуальный микрофон: [cyan]Clean Mic ({engine_name})[/cyan]\n"
+        f"• Приоритет сессии установлен на максимум ([cyan]priority.session = 2000[/cyan]) — KDE 6 и программы выберут его автоматически.",
+        border_style="green"
+    ))
+
+def get_hardware_identity():
+    os_name = "linux"
+    if os.path.isfile("/etc/os-release"):
+        with open("/etc/os-release", "r", errors="ignore") as f:
+            txt = f.read()
+        m_id = re.search(r'^ID="?([^"\n]+)"?', txt, re.M)
+        m_ver = re.search(r'^VERSION_ID="?([^"\n]+)"?', txt, re.M)
+        if m_id:
+            os_name = m_id.group(1) + (m_ver.group(1) if m_ver else "")
+
+    mb_vendor = ""
+    mb_name = ""
+    for p in ("/sys/class/dmi/id/board_vendor", "/sys/class/dmi/id/sys_vendor"):
+        if os.path.isfile(p):
+            with open(p, "r", errors="ignore") as f:
+                val = f.read().strip()
+            if val and "To Be Filled" not in val and "Default string" not in val:
+                mb_vendor = val
+                break
+    for p in ("/sys/class/dmi/id/board_name", "/sys/class/dmi/id/product_name"):
+        if os.path.isfile(p):
+            with open(p, "r", errors="ignore") as f:
+                val = f.read().strip()
+            if val and "To Be Filled" not in val and "Default string" not in val:
+                mb_name = val
+                break
+    motherboard = f"{mb_vendor} {mb_name}".strip() or "unknown_board"
 
     codecs = []
     for c in glob.glob("/proc/asound/card*/codec*"):
         if os.path.isfile(c):
             try:
                 with open(c, "r", errors="ignore") as f:
-                    first_line = f.readline().strip()
-                    if "Codec:" in first_line:
-                        codecs.append(first_line.replace("Codec:", "").strip())
+                    line = f.readline().strip()
+                if "Codec:" in line:
+                    codecs.append(line.replace("Codec:", "").strip())
             except Exception:
                 pass
     codecs = list(dict.fromkeys(codecs))
 
-    primary_audio_name = "audio"
-    primary_audio_id = "noid"
-    analog_codecs = [c for c in codecs if "hdmi" not in c.lower() and "displayport" not in c.lower()]
-    if analog_codecs:
-        primary_audio_name = analog_codecs[0]
-    elif codecs:
-        primary_audio_name = codecs[0]
-    elif audio_devices:
-        primary_audio_name = audio_devices[0]["name"]
+    pci_audio = []
+    if has_tool("lspci"):
+        lspci_out = run_cmd("lspci -nn")
+        for line in lspci_out.splitlines():
+            if re.search(r"\[(0401|0403)\]", line) or re.search(r"(Audio|Sound)", line, re.I):
+                if re.search(r"(Camera|IPU6|Imaging|Video)", line, re.I):
+                    continue
+                id_m = re.search(r"\[([0-9a-fA-F]{4}:[0-9a-fA-F]{4})\]", line)
+                dev_id = id_m.group(1) if id_m else "unknown_id"
+                desc_m = re.sub(r"^[0-9a-fA-F:.]+\s+[^:]+:\s*", "", line)
+                desc_m = re.sub(r"\s*\[[0-9a-fA-F]{4}:[0-9a-fA-F]{4}\].*$", "", desc_m).strip()
+                pci_audio.append({"bus": "PCI", "id": dev_id, "name": desc_m})
 
-    if audio_devices and audio_devices[0]["id"]:
-        primary_audio_id = audio_devices[0]["id"].replace(":", "-")
-    else:
-        for ac in alsa_cards:
-            if ac["device_id"]:
-                primary_audio_id = ac["device_id"].replace(":", "-")
-                break
+    usb_audio = []
+    if has_tool("lsusb"):
+        lsusb_out = run_cmd("lsusb")
+        for line in lsusb_out.splitlines():
+            if re.search(r"(Audio|Headset|Microphone|Sound|DAC|Realtek|C-Media)", line, re.I):
+                id_m = re.search(r"ID\s+([0-9a-fA-F]{4}:[0-9a-fA-F]{4})\s+(.+)", line)
+                if id_m:
+                    usb_audio.append({"bus": "USB", "id": id_m.group(1), "name": id_m.group(2).strip()})
 
-    os_tag = f"{os_id}{os_ver}" if os_ver else os_id
+    alsa_cards = []
+    for card_dir in sorted(glob.glob("/sys/class/sound/card*")):
+        cname = os.path.basename(card_dir)
+        id_file = os.path.join(card_dir, "id")
+        card_id_str = ""
+        if os.path.isfile(id_file):
+            with open(id_file, "r", errors="ignore") as f:
+                card_id_str = f.read().strip()
+        dev_path = os.path.join(card_dir, "device")
+        modalias = ""
+        hw_id = ""
+        if os.path.isfile(os.path.join(dev_path, "modalias")):
+            with open(os.path.join(dev_path, "modalias"), "r", errors="ignore") as f:
+                modalias = f.read().strip()
+            m_pci = re.search(r"v0000([0-9A-Fa-f]{4})d0000([0-9A-Fa-f]{4})", modalias)
+            m_usb = re.search(r"v([0-9A-Fa-f]{4})p([0-9A-Fa-f]{4})", modalias)
+            if m_pci:
+                hw_id = f"{m_pci.group(1).lower()}:{m_pci.group(2).lower()}"
+            elif m_usb:
+                hw_id = f"{m_usb.group(1).lower()}:{m_usb.group(2).lower()}"
+        alsa_cards.append({
+            "card": cname,
+            "alsa_id": card_id_str,
+            "device_id": hw_id,
+            "modalias": modalias
+        })
+
+    primary_codec = next((c for c in codecs if "HDMI" not in c.upper()), codecs[0] if codecs else "")
+    if not primary_codec:
+        primary_codec = pci_audio[0]["name"] if pci_audio else (usb_audio[0]["name"] if usb_audio else "unknown_audio")
+
+    primary_dev_id = (
+        (alsa_cards[0]["device_id"] if alsa_cards and alsa_cards[0]["device_id"] else "")
+        or (pci_audio[0]["id"] if pci_audio else "")
+        or (usb_audio[0]["id"] if usb_audio else "no_id")
+    )
 
     return {
-        "os_name": os_name,
-        "os_tag": sanitize_filename_part(os_tag, 20),
-        "kernel": kernel,
-        "motherboard": mobo_full,
-        "motherboard_short": sanitize_filename_part(mobo_short, 28),
-        "audio_primary": sanitize_filename_part(primary_audio_name, 28),
-        "audio_device_id": sanitize_filename_part(primary_audio_id, 16),
+        "os": os_name,
+        "motherboard": motherboard,
         "codecs": codecs,
-        "audio_controllers": audio_devices,
-        "alsa_cards": alsa_cards
+        "controllers": pci_audio + usb_audio,
+        "alsa_cards": alsa_cards,
+        "primary_audio": primary_codec,
+        "primary_id": primary_dev_id,
     }
 
+def sanitize_filename_part(text):
+    cleaned = re.sub(r"[^a-zA-Z0-9а-яА-ЯёЁ._-]+", "_", text.strip())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_.")
+    return cleaned or "unknown"
 
-def export_diagnostic_file(output_dir=".", quiet=False):
-    """Формирует и сохраняет подробный JSON-файл диагностики со специальным именем."""
-    global last_sweep_result
-    sys_info = get_system_hw_info()
+def export_json_report():
+    ident = get_hardware_identity()
     hw_st, hw_info, hw_iss = check_hardware()
     alsa_st, alsa_info, alsa_iss = check_alsa()
     pw_st, pw_info, pw_iss = check_pipewire()
     kde_st, kde_info, kde_iss = check_kde_levels()
 
-    filename = f".{sys_info['os_tag']}_{sys_info['audio_primary']}_{sys_info['audio_device_id']}_{sys_info['motherboard_short']}.json"
-    filepath = os.path.join(output_dir, filename)
+    os_part = sanitize_filename_part(ident["os"])
+    audio_part = sanitize_filename_part(ident["primary_audio"])
+    id_part = sanitize_filename_part(ident["primary_id"].replace(":", "-"))
+    board_part = sanitize_filename_part(ident["motherboard"])
 
-    report_data = {
+    filename = f".{os_part}_{audio_part}_{id_part}_{board_part}.json"
+    filepath = os.path.join(os.getcwd(), filename)
+
+    report = {
         "timestamp": datetime.now().isoformat(),
         "system": {
-            "os": sys_info["os_name"],
-            "kernel": sys_info["kernel"],
-            "motherboard": sys_info["motherboard"],
-            "audio_codecs": sys_info["codecs"],
-            "audio_controllers": sys_info["audio_controllers"],
-            "alsa_cards": sys_info["alsa_cards"],
+            "os": run_cmd("grep '^PRETTY_NAME=' /etc/os-release | cut -d= -f2 | tr -d '\"'") or ident["os"],
+            "kernel": run_cmd("uname -r"),
+            "motherboard": ident["motherboard"],
+            "audio_codecs": ident["codecs"],
+            "audio_controllers": ident["controllers"],
+            "alsa_cards": ident["alsa_cards"],
+            "denoise_enabled": is_denoise_enabled(),
         },
         "diagnostic_chain": {
             "1_hardware": {"status": hw_st, "info": hw_info, "issues": hw_iss},
@@ -276,164 +468,90 @@ def export_diagnostic_file(output_dir=".", quiet=False):
             "3_pipewire_wp": {"status": pw_st, "info": pw_info, "issues": pw_iss},
             "4_kde_levels": {"status": kde_st, "info": kde_info, "issues": kde_iss},
         },
-        "acoustic_sweep_test": last_sweep_result if last_sweep_result else "not_run_yet",
+        "acoustic_sweep_test": last_sweep_report,
         "raw_outputs": {
             "aplay_l": run_cmd("aplay -l"),
             "arecord_l": run_cmd("arecord -l"),
             "pw_metadata": run_cmd("pw-metadata -n settings"),
-            "wpctl_status": run_cmd("wpctl status") if shutil.which("wpctl") else "",
-        }
+            "wpctl_status": run_cmd("wpctl status"),
+        },
     }
 
-    try:
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(report_data, f, ensure_ascii=False, indent=2)
-        abs_path = os.path.abspath(filepath)
-        if not quiet:
-            console.print(Panel(
-                f"[bold green]✔ Диагностический файл успешно создан![/bold green]\n"
-                f"[bold]Имя файла:[/bold] [cyan]{filename}[/cyan]\n"
-                f"[bold]Полный путь:[/bold] [dim]{abs_path}[/dim]",
-                border_style="green"
-            ))
-        return filename, abs_path
-    except Exception as e:
-        if not quiet:
-            console.print(f"[bold red]✖ Ошибка при сохранении файла {filepath}: {e}[/bold red]")
-        return None, None
+    with open(filepath, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2)
 
+    return filepath
 
-def get_system_mic_volume():
-    """Возвращает текущую громкость микрофона в системе (float 0.0..1.5) или None."""
-    if shutil.which("wpctl"):
-        out = run_cmd("wpctl get-volume @DEFAULT_AUDIO_SOURCE@")
-        m = re.search(r"Volume:\s*([\d.]+)", out)
-        if m:
-            return float(m.group(1))
-    elif shutil.which("pactl"):
-        out = run_cmd("pactl get-source-volume @DEFAULT_SOURCE@")
-        m = re.search(r"(\d+)%", out)
-        if m:
-            return int(m.group(1)) / 100.0
+def get_physical_mic_target():
+    if has_tool("pw-dump"):
+        out = run_cmd("pw-dump Node")
+        names = re.findall(r"\"node\.name\":\s*\"(alsa_input\.[^\"]+)\"", out)
+        if names:
+            return names[0]
+    if has_tool("pw-cli"):
+        out = run_cmd("pw-cli list-objects Node")
+        names = re.findall(r"node\.name\s*=\s*\"(alsa_input\.[^\"]+)\"", out)
+        if names:
+            return names[0]
     return None
 
-
-def set_system_mic_volume(vol_float):
-    """Устанавливает громкость микрофона в системе (float 0.0..1.5)."""
-    if vol_float is None:
-        return
-    if shutil.which("wpctl"):
-        run_cmd(f"wpctl set-volume @DEFAULT_AUDIO_SOURCE@ {vol_float:.2f}")
-    elif shutil.which("pactl"):
-        pct = int(round(vol_float * 100))
-        run_cmd(f"pactl set-source-volume @DEFAULT_SOURCE@ {pct}%")
-
-
-def reset_all_alsa_boosts(silent=True, limit_capture=False):
-    """Обнуляет Boost-регуляторы, не трогая пользовательскую громкость (если limit_capture=False)."""
-    saved_vol = get_system_mic_volume() if not limit_capture else None
-
-    cards_out = run_cmd("cat /proc/asound/cards")
-    card_ids = re.findall(r"^\s*(\d+)\s+\[", cards_out, re.M)
-    for cid in card_ids:
-        amixer_out = run_cmd(f"amixer -c {cid} contents")
-        boost_blocks = re.findall(r"name='([^']*Boost[^']*)'.*?values=(\d+)", amixer_out, re.S)
-        for bname, val_cnt in boost_blocks:
-            cnt = int(val_cnt) if val_cnt.isdigit() else 1
-            zeros = ",".join(["0"] * cnt)
-            run_cmd(f"amixer -c {cid} cset name='{bname}' {zeros}")
-            if not silent:
-                console.print(f"[green]✔[/green] Карта {cid}: сброшен [cyan]{bname}[/cyan] в {zeros}")
-
-        if limit_capture:
-            cap_blocks = re.findall(r"name='(Capture Volume)'.*?values=(\d+),min=(\d+),max=(\d+).*?: values=([\d,]+)", amixer_out, re.S)
-            for cname, val_cnt, cmin, cmax, cur_vals in cap_blocks:
-                cnt = int(val_cnt) if val_cnt.isdigit() else 1
-                imax = int(cmax)
-                safe_val = max(int(cmin), int(imax * 0.45))
-                v_list = [int(x) for x in cur_vals.strip(",").split(",") if x.isdigit()]
-                if any(v > safe_val for v in v_list):
-                    target_str = ",".join([str(safe_val)] * cnt)
-                    run_cmd(f"amixer -c {cid} cset name='{cname}' {target_str}")
-                    if not silent:
-                        console.print(f"[green]✔[/green] Карта {cid}: аппаратный [cyan]{cname}[/cyan] снижен до {target_str} (из {imax})")
-
-    if not limit_capture and saved_vol is not None:
-        set_system_mic_volume(saved_vol)
-
-
-def get_rec_cmd(wav_path=None):
-    if shutil.which("pw-record"):
-        if wav_path:
-            return ["pw-record", "--format=s16", "--rate=48000", "--channels=1", wav_path]
-        return ["pw-record", "--raw", "--format=s16", "--rate=48000", "--channels=1", "-"]
-    if shutil.which("parec"):
-        if wav_path:
-            return ["parec", "--format=s16le", "--rate=48000", "--channels=1", "--file-format=wav", wav_path]
-        return ["parec", "--raw", "--format=s16le", "--rate=48000", "--channels=1", "--latency-msec=50"]
-    if shutil.which("arecord"):
-        if wav_path:
-            return ["arecord", "-f", "S16_LE", "-r", "48000", "-c", "1", "-t", "wav", wav_path]
-        return ["arecord", "-f", "S16_LE", "-r", "48000", "-c", "1", "-t", "raw", "-q"]
+def get_rec_cmd(output_target="-", raw_stream=False):
+    if has_tool("pw-record"):
+        cmd = ["pw-record", "--rate=48000", "--channels=1", "--format=s16"]
+        if raw_stream:
+            cmd.append("--raw")
+        cmd.append(output_target)
+        return cmd
+    if has_tool("parec"):
+        cmd = ["parec", "--format=s16le", "--rate=48000", "--channels=1", "--latency-msec=40"]
+        if raw_stream:
+            cmd.append("--raw")
+        else:
+            cmd.extend(["--file-format=wav", output_target])
+        return cmd
+    if has_tool("arecord"):
+        fmt_type = "raw" if raw_stream else "wav"
+        return ["arecord", "-f", "S16_LE", "-r", "48000", "-c", "1", "-t", fmt_type, "-q", output_target]
     return None
 
-
-def get_play_cmd(wav_path):
-    if shutil.which("pw-play"):
-        return ["pw-play", wav_path]
-    if shutil.which("paplay"):
-        return ["paplay", wav_path]
-    if shutil.which("aplay"):
-        return ["aplay", "-q", wav_path]
+def get_play_cmd(input_file):
+    if has_tool("pw-play"):
+        return ["pw-play", input_file]
+    if has_tool("paplay"):
+        return ["paplay", input_file]
+    if has_tool("aplay"):
+        return ["aplay", "-q", input_file]
     return None
-
-
-def detect_internal_mic():
-    if shutil.which("wpctl"):
-        inspect_out = run_cmd("wpctl inspect @DEFAULT_AUDIO_SOURCE@")
-        low = inspect_out.lower()
-        if "usb" in low or "headset" in low or "bluez" in low:
-            return False, "Внешний / USB / Bluetooth микрофон"
-        if "internal" in low or "dmic" in low or "acp" in low or "pci" in low:
-            return True, "Встроенный микрофон ноутбука"
-    if shutil.which("pactl"):
-        src_name = run_cmd("pactl get-default-source").lower()
-        if "usb" in src_name or "bluez" in src_name:
-            return False, "Внешний / USB / Bluetooth микрофон"
-        if "pci" in src_name or "acp" in src_name:
-            return True, "Встроенный микрофон ноутбука"
-    return True, "Предположительно встроенный микрофон"
-
 
 def mic_level_worker():
     global mic_peak_pct, stop_audio_thread
-    cmd = get_rec_cmd(wav_path=None)
+    cmd = get_rec_cmd("-", raw_stream=True)
     if not cmd:
         mic_peak_pct = -1
         return
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         time.sleep(0.35)
-        reset_all_alsa_boosts(silent=True, limit_capture=False)
-
-        proc.stdout.read(8192)
-
+        reset_all_alsa_boosts(preserve_mic_vol=True)
         chunk_size = 2048
+        for _ in range(4):
+            proc.stdout.read(chunk_size)
+
         while not stop_audio_thread and proc.poll() is None:
             data = proc.stdout.read(chunk_size)
-            if not data:
+            if not data or len(data) < 2:
                 break
             count = len(data) // 2
-            if count == 0:
-                continue
             samples = struct.unpack(f"<{count}h", data[:count * 2])
-            mean_val = sum(samples) / count
-            peak = max(abs(s - mean_val) for s in samples)
+            if samples:
+                mean_val = sum(samples) / count
+                peak = max(abs(s - mean_val) for s in samples)
+            else:
+                peak = 0
             mic_peak_pct = min(100, int((peak / 32767.0) * 100))
         proc.terminate()
     except Exception:
         mic_peak_pct = -1
-
 
 def check_hardware(cached_hw=None):
     if cached_hw:
@@ -470,7 +588,6 @@ def check_hardware(cached_hw=None):
     status = "OK" if not issues else "WARN"
     return status, info, issues
 
-
 def check_alsa():
     issues = []
     info = []
@@ -487,39 +604,39 @@ def check_alsa():
     card_ids = re.findall(r"^\s*(\d+)\s+\[", cards_out, re.M)
     for cid in card_ids:
         amixer_out = run_cmd(f"amixer -c {cid} contents")
-        boost_blocks = re.findall(r"name='([^']*Boost[^']*)'.*?: values=([\d,]+)", amixer_out, re.S)
+        boost_blocks = re.findall(r"name='([^']*Boost[^']*)'.*?values=([\d,]+)", amixer_out, re.S)
         for name, vals in boost_blocks:
             clean_vals = vals.strip(",")
             v_list = [int(x) for x in clean_vals.split(",") if x.isdigit()]
-            if any(v > 0 for v in v_list):
-                issues.append(f"Карта {cid}: '{name}' = {clean_vals} (вызывает хрипы!)")
+            if any(v > 2 for v in v_list):
+                issues.append(f"Карта {cid}: '{name}' = {clean_vals} (критический перегруз!)")
+            elif any(v > 0 for v in v_list):
+                info.append(f"Карта {cid}: {name} = {clean_vals} (компенсировано микшером)")
             else:
                 info.append(f"Карта {cid}: {name} = {clean_vals} (OK)")
 
     status = "OK" if not issues else "ERR"
     return status, info, issues
 
-
 def check_pipewire():
     issues = []
     info = []
 
     srv = "Не определен"
-    if shutil.which("pw-cli"):
-        pw_info = run_cmd("pw-cli info 0")
-        if pw_info:
-            ver_m = re.search(r'core\.version\s*=\s*"([^"]+)"', pw_info)
-            ver = f" v{ver_m.group(1)}" if ver_m else ""
-            srv = f"PipeWire{ver}"
-    if srv == "Не определен" and shutil.which("pactl"):
+    if has_tool("wpctl"):
+        wp_out = run_cmd("wpctl status")
+        m = re.search(r"PipeWire\s+'([^']+)'\s+\[([^\]]+)\]", wp_out)
+        if m:
+            srv = f"PipeWire {m.group(2).split(',')[0]}"
+    if srv == "Не определен" and has_tool("pactl"):
         pactl = run_cmd("pactl info")
         srv_match = re.search(r"Server Name:\s*(.+)", pactl)
         if srv_match:
-            srv = srv_match.group(1).strip()
+            srv = srv_match.group(1)
 
-    info.append(f"Сервер: {srv}")
+    info.append(f"Сервер: {srv} | Шумодав: {get_denoise_status_label()}")
     if "PipeWire" not in srv:
-        issues.append("Используется не PipeWire (или служба не запущена)")
+        issues.append("Используется не PipeWire")
 
     meta = run_cmd("pw-metadata -n settings")
     rate_m = re.search(r"clock\.rate.*?value:'(\d+)'", meta)
@@ -545,31 +662,32 @@ def check_pipewire():
     status = "OK" if not issues else "WARN"
     return status, info, issues
 
-
 def check_kde_levels():
     issues = []
     info = []
 
-    if shutil.which("wpctl"):
+    if has_tool("wpctl"):
         src_out = run_cmd("wpctl get-volume @DEFAULT_AUDIO_SOURCE@")
         m_src = re.search(r"Volume:\s*([\d.]+)", src_out)
         if m_src:
             vol = int(round(float(m_src.group(1)) * 100))
-            mute_tag = " [MUTE]" if "MUTED" in src_out else ""
-            info.append(f"Микрофон (Default): {vol}%{mute_tag}")
-            if vol > 85:
+            muted = "MUTED" in src_out
+            info.append(f"Микрофон (Default): {vol}%{' [MUTE]' if muted else ''}")
+            if vol > 85 and not is_denoise_enabled():
                 issues.append(f"Перегруз микрофона ({vol}% > 85%) в KDE!")
+            elif vol > 100:
+                issues.append(f"Программный перегруз микрофона ({vol}% > 100%)!")
 
-        snk_out = run_cmd("wpctl get-volume @DEFAULT_AUDIO_SINK@")
-        m_snk = re.search(r"Volume:\s*([\d.]+)", snk_out)
-        if m_snk:
-            vol = int(round(float(m_snk.group(1)) * 100))
-            mute_tag = " [MUTE]" if "MUTED" in snk_out else ""
-            info.append(f"Выход (Default): {vol}%{mute_tag}")
+        sink_out = run_cmd("wpctl get-volume @DEFAULT_AUDIO_SINK@")
+        m_sink = re.search(r"Volume:\s*([\d.]+)", sink_out)
+        if m_sink:
+            vol = int(round(float(m_sink.group(1)) * 100))
+            muted = "MUTED" in sink_out
+            info.append(f"Выход (Default): {vol}%{' [MUTE]' if muted else ''}")
             if vol > 100:
                 issues.append(f"Перегруз динамиков ({vol}% > 100%)!")
 
-    elif shutil.which("pactl"):
+    if not info and has_tool("pactl"):
         sources = run_cmd("pactl list sources")
         for b in sources.split("Source #")[1:]:
             name_m = re.search(r"Description:\s*(.+)", b)
@@ -593,14 +711,11 @@ def check_kde_levels():
                 info.append(f"Выход [{desc[:20]}]: {vol}%")
                 if vol > 100:
                     issues.append(f"Перегруз динамиков ({vol}% > 100%)!")
-    else:
-        info.append("Утилиты wpctl / pactl не найдены")
 
     status = "OK" if not issues else "ERR"
     return status, info, issues
 
-
-def build_dashboard(cached_hw=None, is_live=False, exit_on_q=False):
+def build_dashboard(cached_hw=None, is_live=False, standalone_live=True):
     stages = [
         ("1. ЖЕЛЕЗО / КОДЕК", check_hardware(cached_hw)),
         ("2. ЯДРО / ALSA", check_alsa()),
@@ -609,12 +724,23 @@ def build_dashboard(cached_hw=None, is_live=False, exit_on_q=False):
     ]
 
     if is_live:
-        if exit_on_q:
-            mode_tag = "[bold green]● LIVE МОНИТОРИНГ[/bold green]  |  [cyan]\\[+/-] Громкость мик.[/cyan]  |  [cyan]\\[b] Сброс Boost[/cyan]  |  [cyan]\\[q] Выход[/cyan]"
+        if standalone_live:
+            mode_tag = (
+                r"[bold green]● LIVE МОНИТОРИНГ[/bold green]  |  "
+                r"[cyan]\[+/-] Громкость мик.[/cyan]  |  "
+                r"[cyan]\[b] Сброс Boost[/cyan]  |  "
+                r"[cyan]\[q] Выход[/cyan]"
+            )
         else:
-            mode_tag = "[bold green]● LIVE МОНИТОРИНГ[/bold green]  |  [cyan]\\[+/-] Громкость мик.[/cyan]  |  [cyan]\\[b] Сброс Boost[/cyan]  |  [cyan]\\[m / Enter] На главный экран[/cyan]  |  [cyan]\\[q] Выход[/cyan]"
+            mode_tag = (
+                r"[bold green]● LIVE МОНИТОРИНГ[/bold green]  |  "
+                r"[cyan]\[+/-] Громкость мик.[/cyan]  |  "
+                r"[cyan]\[b] Сброс Boost[/cyan]  |  "
+                r"[cyan]\[m / Enter] На главный экран[/cyan]  |  "
+                r"[cyan]\[q] Выход[/cyan]"
+            )
     else:
-        mode_tag = "[dim]Пошаговая диагностика: Железо ➔ Ядро/ALSA ➔ PipeWire ➔ KDE Plasma 6[/dim]"
+        mode_tag = "[dim]Диагностика прохождения аудиосигнала в реальном времени[/dim]"
 
     header = Panel.fit(
         f"[bold cyan]LINUX AUDIO CHAIN DIAGNOSTIC DASHBOARD[/bold cyan]\n{mode_tag}",
@@ -632,7 +758,7 @@ def build_dashboard(cached_hw=None, is_live=False, exit_on_q=False):
     table = Table(box=box.ROUNDED, expand=True, show_lines=True)
     table.add_column("Звено цепочки", style="bold", width=20)
     table.add_column("Статус", justify="center", width=10)
-    table.add_column("Текущие параметры", width=42)
+    table.add_column("Текущие параметры", width=44)
     table.add_column("Выявленные проблемы / Рекомендации", width=45)
 
     all_issues = []
@@ -647,6 +773,8 @@ def build_dashboard(cached_hw=None, is_live=False, exit_on_q=False):
     elements = [header, Text("\n"), chain_text, Text("\n"), table]
 
     if is_live:
+        cur_vol = get_mic_volume_pct()
+        vol_label = f" (Уровень мик.: [bold cyan]{cur_vol}%[/bold cyan])" if cur_vol is not None else ""
         if mic_peak_pct >= 0:
             bar_len = 40
             filled = int((mic_peak_pct / 100.0) * bar_len)
@@ -654,8 +782,8 @@ def build_dashboard(cached_hw=None, is_live=False, exit_on_q=False):
             clip_warn = " [bold red blink]CLIPPING / ПЕРЕГРУЗ![/bold red blink]" if mic_peak_pct >= 92 else ""
             bar_str = f"[{bar_color}]{'█' * filled}[/{bar_color}][dim]{'░' * (bar_len - filled)}[/dim] {mic_peak_pct:3d}%{clip_warn}"
         else:
-            bar_str = "[dim]Утилиты записи (pw-record / parec / arecord) недоступны[/dim]"
-        elements.append(Panel(f"[bold]Входной сигнал микрофона (VU-метр):[/bold]  {bar_str}", border_style="blue"))
+            bar_str = "[dim]Утилиты записи (pw-record / parec / arecord) не найдены[/dim]"
+        elements.append(Panel(f"[bold]Входной сигнал микрофона (VU-метр){vol_label}:[/bold]  {bar_str}", border_style="blue"))
 
     if not all_issues:
         elements.append(Panel("[bold green]✔ Вся звуковая цепочка настроена оптимально! Хрипов быть не должно.[/bold green]", border_style="green"))
@@ -665,53 +793,50 @@ def build_dashboard(cached_hw=None, is_live=False, exit_on_q=False):
 
     return Group(*elements)
 
-
-def run_live_monitor(exit_on_q=False):
+def run_live_monitor(standalone=True):
     global stop_audio_thread
     stop_audio_thread = False
     hw_data = check_hardware()
     t = threading.Thread(target=mic_level_worker, daemon=True)
     t.start()
 
-    is_tty = sys.stdin.isatty()
-    old_settings = None
-    if is_tty:
-        old_settings = termios.tcgetattr(sys.stdin)
-        tty.setcbreak(sys.stdin.fileno())
-
+    fd = sys.stdin.fileno() if sys.stdin.isatty() else None
+    old_settings = termios.tcgetattr(fd) if fd is not None else None
+    exit_action = "menu"
     try:
-        with Live(build_dashboard(hw_data, is_live=True, exit_on_q=exit_on_q), refresh_per_second=4, screen=True) as live:
-            while not stop_audio_thread:
-                if is_tty and select.select([sys.stdin], [], [], 0.25)[0]:
-                    ch = sys.stdin.read(1).lower()
-                    if ch in ("q", "й", "0"):
-                        stop_audio_thread = True
-                        if old_settings:
-                            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
-                        console.print("[cyan]Завершение работы.[/cyan]")
-                        sys.exit(0)
-                    elif ch in ("b", "и"):
-                        reset_all_alsa_boosts(silent=True, limit_capture=False)
-                    elif ch in ("+", "="):
-                        cur = get_system_mic_volume()
-                        if cur is not None:
-                            set_system_mic_volume(min(1.0, cur + 0.05))
-                    elif ch in ("-", "_"):
-                        cur = get_system_mic_volume()
-                        if cur is not None:
-                            set_system_mic_volume(max(0.05, cur - 0.05))
-                    elif ch in ("m", "ь", "\r", "\n") and not exit_on_q:
-                        stop_audio_thread = True
-                        break
-                else:
-                    if not is_tty:
-                        time.sleep(0.25)
-                live.update(build_dashboard(hw_data, is_live=True, exit_on_q=exit_on_q))
+        if fd is not None:
+            tty.setcbreak(fd)
+        with Live(build_dashboard(hw_data, is_live=True, standalone_live=standalone), refresh_per_second=4, screen=True) as live:
+            while True:
+                time.sleep(0.15)
+                live.update(build_dashboard(hw_data, is_live=True, standalone_live=standalone))
+                if fd is not None:
+                    rlist, _, _ = select.select([sys.stdin], [], [], 0.05)
+                    if rlist:
+                        ch = sys.stdin.read(1).lower()
+                        if ch in ("q", "й", "\x03"):
+                            exit_action = "quit"
+                            break
+                        if ch in ("m", "ь", "\r", "\n") and not standalone:
+                            exit_action = "menu"
+                            break
+                        if ch in ("b", "и"):
+                            reset_all_alsa_boosts(preserve_mic_vol=True)
+                        if ch in ("+", "="):
+                            cur = get_mic_volume_pct()
+                            if cur is not None:
+                                set_mic_volume_pct(cur + 5)
+                        if ch in ("-", "_"):
+                            cur = get_mic_volume_pct()
+                            if cur is not None:
+                                set_mic_volume_pct(cur - 5)
+    except KeyboardInterrupt:
+        exit_action = "quit"
     finally:
         stop_audio_thread = True
-        if is_tty and old_settings:
-            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
-
+        if old_settings is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+    return exit_action
 
 def apply_fixes():
     console.clear()
@@ -736,7 +861,7 @@ def apply_fixes():
     wp_conf = os.path.join(wp_dir, "99-alsa-fix.conf")
     with open(wp_conf, "w") as f:
         f.write("""monitor.alsa.properties = {
-  alsa.use-ucm = false
+    alsa.use-ucm = false
 }
 
 monitor.alsa.rules = [
@@ -746,11 +871,11 @@ monitor.alsa.rules = [
     ]
     actions = {
       update-props = {
-        audio.rate             = 48000
-        audio.allowed-rates    = "48000"
-        api.alsa.period-size   = 1024
-        api.alsa.headroom      = 1024
-        api.alsa.soft-mixer    = true
+        audio.rate                      = 48000
+        audio.allowed-rates             = "48000"
+        api.alsa.period-size            = 1024
+        api.alsa.headroom               = 1024
+        api.alsa.soft-mixer             = true
         session.suspend-timeout-seconds = 0
       }
     }
@@ -761,55 +886,57 @@ monitor.alsa.rules = [
     ]
     actions = {
       update-props = {
-        audio.rate             = 48000
-        audio.allowed-rates    = "48000"
-        api.alsa.period-size   = 1024
-        api.alsa.headroom      = 1024
+        audio.rate                      = 48000
+        audio.allowed-rates             = "48000"
+        api.alsa.period-size            = 1024
+        api.alsa.headroom               = 1024
         session.suspend-timeout-seconds = 0
       }
     }
   }
 ]
 """)
-    console.print(f"[green]✔[/green] Создан конфиг WirePlumber (48000 Гц + отключение авто-буста UCM): [cyan]{wp_conf}[/cyan]")
+    console.print(f"[green]✔[/green] Создан конфиг WirePlumber (48 кГц + запрет авто-буста UCM): [cyan]{wp_conf}[/cyan]")
 
-    reset_all_alsa_boosts(silent=False, limit_capture=True)
+    reset_all_alsa_boosts(preserve_mic_vol=False)
+    console.print("[green]✔[/green] Аппаратные регуляторы Mic Boost сброшены в 0")
 
-    if shutil.which("wpctl"):
-        run_cmd("wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 0.45")
-        snk_out = run_cmd("wpctl get-volume @DEFAULT_AUDIO_SINK@")
-        m_snk = re.search(r"Volume:\s*([\d.]+)", snk_out)
-        if m_snk and float(m_snk.group(1)) > 1.0:
+    set_mic_volume_pct(55)
+    if has_tool("wpctl"):
+        sink_out = run_cmd("wpctl get-volume @DEFAULT_AUDIO_SINK@")
+        m_sink = re.search(r"Volume:\s*([\d.]+)", sink_out)
+        if m_sink and float(m_sink.group(1)) > 1.0:
             run_cmd("wpctl set-volume @DEFAULT_AUDIO_SINK@ 1.00")
-        console.print("[green]✔[/green] Уровень микрофона установлен на 45%, перегруз динамиков снят")
-    elif shutil.which("pactl"):
-        run_cmd("pactl set-source-volume @DEFAULT_SOURCE@ 45%")
+    elif has_tool("pactl"):
         sinks = run_cmd("pactl list short sinks | awk '{print $1}'")
         for s_id in sinks.splitlines():
             vol_out = run_cmd(f"pactl get-sink-volume {s_id}")
             m = re.search(r"(\d+)%", vol_out)
             if m and int(m.group(1)) > 100:
                 run_cmd(f"pactl set-sink-volume {s_id} 100%")
-        console.print("[green]✔[/green] Уровень микрофона установлен на 45%, перегруз динамиков снят")
+    console.print("[green]✔[/green] Уровень микрофона установлен на 55%, программный перегруз динамиков (>100%) снят")
 
-    run_cmd("systemctl --user restart pipewire pipewire-pulse wireplumber")
-    time.sleep(0.5)
-    reset_all_alsa_boosts(silent=True, limit_capture=False)
-    console.print("[green]✔[/green] Службы PipeWire и WirePlumber перезапущены, ALSA зафиксирована")
+    restart_pipewire_stack()
+    time.sleep(0.8)
+    reset_all_alsa_boosts(preserve_mic_vol=False)
+    set_mic_volume_pct(55)
+    console.print("[green]✔[/green] Службы PipeWire и WirePlumber перезапущены, Boost перепроверен")
 
     ps_path = "/sys/module/snd_hda_intel/parameters/power_save"
     if os.path.exists(ps_path):
         with open(ps_path, "r") as f:
             if f.read().strip() != "0":
                 console.print("\n[bold yellow]⚠ Для отключения энергосбережения звуковой карты (power_save=0) и сохранения ALSA нужны права root.[/bold yellow]")
-                ch = read_single_key("Применить системный фикс через 'su -' прямо сейчас? [bold cyan]\\[y / n][/bold cyan]: ", allowed={"y", "н", "n", "т", "\r", "\n"})
+                ch = read_single_key(
+                    r"Применить системный фикс через 'su -' прямо сейчас? [bold cyan]\[y / n][/bold cyan]: ",
+                    allowed={"y", "н", "n", "т", "\r", "\n"}
+                )
                 if ch in ("y", "н"):
                     root_cmd = 'echo "options snd_hda_intel power_save=0 power_save_controller=N" > /etc/modprobe.d/audio_powersave.conf && alsactl store'
                     os.system(f"su - -c '{root_cmd}'")
-                    console.print("[green]✔[/green] Системный конфиг записан (потребуется перезагрузка для применения опций модуля ядра).")
+                    console.print("[green]✔[/green] Системный конфиг записан (потребуется перезагрузка для применения опций ядра).")
 
     console.print("\n[bold green]✔ Все исправления применены![/bold green]")
-
 
 def generate_sweep_wav(filepath, f_start=60.0, f_end=8000.0, duration=5.0, amplitude=0.55):
     num_samples = int(SAMPLE_RATE * duration)
@@ -833,41 +960,35 @@ def generate_sweep_wav(filepath, f_start=60.0, f_end=8000.0, duration=5.0, ampli
             frames.extend(struct.pack("<h", val))
         wf.writeframes(frames)
 
-
 def analyze_recording(filepath, f_start=60.0, f_end=8000.0):
-    if not os.path.exists(filepath) or os.path.getsize(filepath) < 100:
-        return {}, {}, 0, 0.0
     with wave.open(filepath, "r") as wf:
         raw = wf.readframes(wf.getnframes())
-    if len(raw) < 4:
-        return {}, {}, 0, 0.0
     samples = struct.unpack(f"<{len(raw)//2}h", raw)
     total_samples = len(samples)
-    duration = total_samples / SAMPLE_RATE
-    if duration <= 0.6:
+    if total_samples == 0:
         return {}, {}, 0, 0.0
 
     noise_samples = samples[:int(SAMPLE_RATE * 0.25)]
-    noise_rms = math.sqrt(sum((s / 32767.0) ** 2 for s in noise_samples) / len(noise_samples)) if noise_samples else 0.0
+    noise_rms = math.sqrt(sum((s / 32767.0) ** 2 for s in noise_samples) / max(1, len(noise_samples)))
 
-    active_samples = samples[int(SAMPLE_RATE * 0.3):]
-    active_dur = len(active_samples) / SAMPLE_RATE
-    k = math.log(f_end / f_start) / active_dur
+    sweep_samples = samples[int(SAMPLE_RATE * 0.3):]
+    duration = max(0.5, len(sweep_samples) / SAMPLE_RATE)
 
+    k = math.log(f_end / f_start) / duration
     band_peaks = {b[0]: [] for b in BANDS}
     band_rms = {b[0]: [] for b in BANDS}
     clipping_count = 0
 
     window_size = int(SAMPLE_RATE * 0.05)
-    for start in range(0, len(active_samples) - window_size, window_size):
-        chunk = active_samples[start:start + window_size]
+    for start in range(0, len(sweep_samples) - window_size, window_size):
+        chunk = sweep_samples[start:start + window_size]
         t_mid = (start + window_size / 2) / SAMPLE_RATE
         cur_freq = f_start * math.exp(k * t_mid)
 
         peak = max(abs(s) for s in chunk) / 32767.0
         rms = math.sqrt(sum((s / 32767.0) ** 2 for s in chunk) / len(chunk))
 
-        if peak >= 0.96:
+        if peak >= 0.95:
             clipping_count += 1
 
         for name, f_lo, f_hi in BANDS:
@@ -877,277 +998,170 @@ def analyze_recording(filepath, f_start=60.0, f_end=8000.0):
 
     return band_peaks, band_rms, clipping_count, noise_rms
 
-
-def run_acoustic_test(from_menu=True):
-    global last_sweep_result
-    first_run = True
+def run_acoustic_test(from_menu=False):
+    global last_sweep_report
     while True:
         console.clear()
+        cur_mic = get_mic_volume_pct()
+        mic_str = f" (Уровень микрофона: [bold cyan]{cur_mic}%[/bold cyan])" if cur_mic is not None else ""
         console.print(Panel.fit(
-            "[bold cyan]АВТОМАТИЧЕСКИЙ АКУСТИЧЕСКИЙ САУНДЧЕК (SWEEP TEST 60 Гц ➔ 8 кГц)[/bold cyan]\n"
-            "[dim]Проверка связки: Динамики ➔ Воздух/Корпус ➔ Микрофон[/dim]",
+            f"[bold cyan]АВТОМАТИЧЕСКИЙ АКУСТИЧЕСКИЙ САУНДЧЕК (SWEEP TEST 60 Гц ➔ 8 кГц)[/bold cyan]\n"
+            f"[dim]Проверка связки: Динамики ➔ Воздух/Корпус ➔ Микрофон{mic_str}[/dim]",
             border_style="cyan"
         ))
-
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_play, \
-             tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_rec:
-            play_path = tmp_play.name
-            rec_path = tmp_rec.name
-
-        rec_cmd = get_rec_cmd(wav_path=rec_path)
-        play_cmd = get_play_cmd(wav_path=play_path)
-
-        if not rec_cmd or not play_cmd:
-            console.print("[bold red]✖ Не найдены утилиты для воспроизведения/записи звука (pw-record/pw-play или arecord/aplay).[/bold red]")
-            os.remove(play_path)
-            os.remove(rec_path)
-            return
-
-        is_internal, mic_desc = detect_internal_mic()
-        cur_vol = get_system_mic_volume()
-        mic_vol_pct = int(round(cur_vol * 100)) if cur_vol is not None else None
-        vol_info = f" | Уровень микрофона: {mic_vol_pct}%" if mic_vol_pct is not None else ""
-        console.print(f"[dim]Утилиты: {rec_cmd[0]} + {play_cmd[0]} | Вход: {mic_desc}{vol_info}[/dim]")
-
-        if first_run:
-            console.print("\n[yellow]1. Соблюдайте тишину в комнате в течение 5 секунд.[/yellow]")
-            console.print("[yellow]2. Тест пройдет на вашем текущем системном уровне микрофона (не изменяя его).[/yellow]")
-            prompt_pre = (
-                "\n[bold cyan]\\[Enter][/bold cyan] Старт  |  [bold cyan]\\[m][/bold cyan] На главный экран  |  [bold cyan]\\[q][/bold cyan] Выход: "
-                if from_menu else
-                "\n[bold cyan]\\[Enter][/bold cyan] Старт  |  [bold cyan]\\[q][/bold cyan] Выход: "
-            )
-            ch = read_single_key(prompt_pre, allowed={"\r", "\n", "m", "ь", "q", "й", "0"})
-            if ch in ("q", "й", "0"):
-                os.remove(play_path)
-                os.remove(rec_path)
-                console.print("[cyan]Завершение работы.[/cyan]")
-                sys.exit(0)
-            if ch in ("m", "ь") and from_menu:
-                os.remove(play_path)
-                os.remove(rec_path)
-                return
+        console.print("\n[yellow]1. Соблюдайте тишину в комнате в течение 5 секунд.[/yellow]")
+        console.print("[yellow]2. Убедитесь, что громкость динамиков стоит на 60–80%, а микрофон не замьючен.[/yellow]")
+        if from_menu:
+            start_prompt = r"\n[bold cyan]\[Enter][/bold cyan] Старт  |  [bold cyan]\[m][/bold cyan] На главный экран  |  [bold cyan]\[q][/bold cyan] Выход: "
+            allowed_start = {"\r", "\n", "m", "ь", "q", "й"}
         else:
-            console.print("\n[bold cyan]↻ Повторный прогон частотного теста...[/bold cyan]")
-
+            start_prompt = r"\n[bold cyan]\[Enter][/bold cyan] Старт  |  [bold cyan]\[q][/bold cyan] Выход: "
+            allowed_start = {"\r", "\n", "q", "й"}
+        ch = read_single_key(start_prompt, allowed=allowed_start)
+        if ch in ("q", "й"):
+            return "quit"
+        if ch in ("m", "ь") and from_menu:
+            return "menu"
+        reset_all_alsa_boosts(preserve_mic_vol=True)
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_play, tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_rec:
+            play_path, rec_path = tmp_play.name, tmp_rec.name
+        phys_mic = get_physical_mic_target() if is_denoise_enabled() else None
+        if phys_mic and has_tool("pw-record"):
+            rec_cmd = ["pw-record", "--rate=48000", "--channels=1", "--format=s16", "--target", phys_mic, rec_path]
+        else:
+            rec_cmd = get_rec_cmd(rec_path, raw_stream=False)
+        play_cmd = get_play_cmd(play_path)
+        if not rec_cmd or not play_cmd:
+            console.print("[bold red]Ошибка: не найдены утилиты воспроизведения/записи.[/bold red]")
+            return "quit"
         console.print("\n[cyan]Генерация тестового сигнала 48000 Гц...[/cyan]")
         generate_sweep_wav(play_path, duration=SWEEP_DURATION)
-
-        console.print("[bold green]▶ Идет замер фона (0.3с) и прогон частот (5 сек)...[/bold green]")
+        console.print("[bold green]▶ Идет замер фона (0.3 сек) и частотный прогон (5 сек)...[/bold green]")
         rec_proc = subprocess.Popen(rec_cmd, stderr=subprocess.DEVNULL)
-        time.sleep(0.25)
-        reset_all_alsa_boosts(silent=True, limit_capture=False)
-        time.sleep(0.1)
+        time.sleep(0.35)
         subprocess.run(play_cmd, stderr=subprocess.DEVNULL)
         time.sleep(0.2)
         rec_proc.terminate()
         rec_proc.wait()
-
-        console.print("[cyan]Анализ частотного отклика, фонового шума и резонансов...[/cyan]\n")
         peaks, rms_vals, clips, noise_rms = analyze_recording(rec_path)
-
-        if os.path.exists(play_path):
-            os.remove(play_path)
-        if os.path.exists(rec_path):
-            os.remove(rec_path)
-
-        if not peaks:
-            console.print("[bold red]✖ Не удалось записать аудиопоток с микрофона (файл пуст).[/bold red]")
-            prompt_post = (
-                "\n[bold cyan]\\[r][/bold cyan] Повторить тест  |  [bold cyan]\\[m / Enter][/bold cyan] На главный экран  |  [bold cyan]\\[q][/bold cyan] Выход: "
-                if from_menu else
-                "\n[bold cyan]\\[r][/bold cyan] Повторить тест  |  [bold cyan]\\[q / Enter][/bold cyan] Выход: "
-            )
-            if wait_action(prompt_post, allow_repeat=True) == "repeat":
-                first_run = False
-                continue
-            return
-
+        os.remove(play_path)
+        os.remove(rec_path)
+        noise_pct = min(100, int(noise_rms * 100 * 3))
+        noise_color = "green" if noise_pct < 12 else ("yellow" if noise_pct < 28 else "red")
+        console.print(f"\n[bold]Фоновый шум (кулер / комната):[/bold] [{noise_color}]{noise_pct}%[/{noise_color}]\n")
         table = Table(box=box.ROUNDED, expand=True)
         table.add_column("Частотный диапазон", style="bold", width=36)
-        table.add_column("График отклика (Уровень)", width=34)
+        table.add_column("График отклика", width=34)
         table.add_column("Пик", justify="right", width=8)
-        table.add_column("Диагноз / Рекомендация", width=42)
-
-        recommendations = []
-        band_pcts = {}
-        bands_report = []
-
+        table.add_column("Диагноз", width=42)
+        recommendations, high_freq_overload, low_freq_rattle, bands_summary = [], False, False, {}
         for name, _, _ in BANDS:
-            p_list = peaks.get(name, [])
-            r_list = rms_vals.get(name, [])
+            p_list, r_list = peaks.get(name, []), rms_vals.get(name, [])
             max_p = max(p_list) if p_list else 0.0
             avg_r = (sum(r_list) / len(r_list)) if r_list else 0.0
-            crest = (max_p / avg_r) if avg_r > 0.001 else 0.0
-
+            crest = (max_p / avg_r) if avg_r > 0.01 else 0.0
             pct = min(100, int(max_p * 100))
-            band_pcts[name] = pct
-            bar_len = 25
-            filled = int((pct / 100.0) * bar_len)
-
-            is_low_band = ("60–120" in name or "120–250" in name)
-            is_rattle = (pct >= 30 and crest > 2.8)
-
+            filled = int((pct / 100.0) * 25)
+            is_low, is_high = ("60–120" in name or "120–250" in name), ("1–4 кГц" in name or "4–8 кГц" in name)
             if pct < 5:
-                color = "dim"
-                diag = "Тишина / микрофон не слышит"
+                color, diag = "dim", "Тишина / микрофон не слышит"
             elif pct >= 90:
-                color = "red"
-                diag = "ЖЕСТКИЙ КЛИППИНГ (ПЕРЕГРУЗ)!"
-                if "1–4" in name or "4–8" in name:
-                    recommendations.append(f"Убавьте громкость динамиков или чувствительность микрофона (сейчас {pct}% в полосе {name.split()[0]} — резонанс ВЧ капсюля).")
-                else:
-                    recommendations.append(f"Слишком громкий сигнал в полосе {name.split()[0]} — убавьте уровень входа в KDE на 15–20%.")
-            elif is_rattle:
-                color = "red"
-                diag = "ДРЕБЕЗГ / РЕЗОНАНС КОРПУСА"
-                if is_low_band:
-                    recommendations.append(f"Срежьте басы ниже 130 Гц (High-pass), корпус дребезжит в полосе {name.split()[0]}.")
-                else:
-                    recommendations.append(f"Приглушите полосу {name.split()[0]} эквалайзером на 3–4 дБ (резонанс).")
+                color, diag = "red", "ПЕРЕГРУЗ / КЛИППИНГ!"
+                if is_high: high_freq_overload = True
+            elif is_low and pct >= 30 and crest > 3.0:
+                color, diag = "red", "ДРЕБЕЗГ КОРПУСА / ДИНАМИКА!"
+                low_freq_rattle = True
+            elif is_low and pct < 25:
+                color, diag = "green", "Норма (слабые низы динамиков)"
             elif pct >= 70:
-                color = "yellow"
-                diag = "Высокий уровень (на грани)"
+                color, diag = "yellow", "Высокий уровень (на грани)"
             else:
-                if is_low_band and pct < 25:
-                    color = "green"
-                    diag = "Норма (динамики не гудят)"
-                else:
-                    color = "green"
-                    diag = "Чистый ровный сигнал"
-
-            bands_report.append({
-                "band": name,
-                "peak_pct": pct,
-                "crest_factor": round(crest, 2),
-                "diagnosis": diag
-            })
-
-            bar = f"[{color}]{'█' * filled}[/{color}][dim]{'░' * (bar_len - filled)}[/dim]"
-            table.add_row(name, bar, f"{pct}%", f"[{color}]{diag}[/{color}]")
-
+                color, diag = "green", "Чистый ровный сигнал"
+            bands_summary[name] = {"peak_pct": pct, "diagnosis": diag}
+            table.add_row(name, f"[{color}]{'█' * filled}[/{color}][dim]{'░' * (25 - filled)}[/dim]", f"{pct}%", f"[{color}]{diag}[/{color}]")
         console.print(table)
-
-        low_avg = (band_pcts.get(BANDS[0][0], 0) + band_pcts.get(BANDS[1][0], 0)) / 2.0
-        high_avg = (band_pcts.get(BANDS[3][0], 0) + band_pcts.get(BANDS[4][0], 0)) / 2.0
-
         if clips > 0:
-            recommendations.insert(0, f"Зафиксировано {clips} зон жесткого клиппинга на СЧ/ВЧ. Уменьшите чувствительность микрофона в KDE на 10–15%.")
-
-        if high_avg >= 85 and low_avg <= 25:
-            recommendations.append("Обнаружен сильный перекос АЧХ в высокие частоты (1–8 кГц = 100% при слабых низах): встроенный микрофон ловит шипение и резкие гармоники динамика.")
-
-        if noise_rms > 0.015 or (is_internal and low_avg > 10):
-            recommendations.append("Повышенный фоновый шум (гул кулера/системы охлаждения): включите 'Подавление шума' + 'Фильтр High-pass 130 Гц' в EasyEffects.")
-
-        if is_internal:
-            recommendations.append("Если используется встроенный микрофон ноутбука и слышен шум вентилятора/корпуса — для чистой записи речи подключите внешний микрофон или гарнитуру (USB / 3.5 мм).")
-
-        unique_recs = list(dict.fromkeys(recommendations))
-
-        # Сохраняем результаты теста для экспорта в JSON (кнопка j)
-        last_sweep_result = {
-            "timestamp": datetime.now().isoformat(),
-            "input_device": mic_desc,
-            "is_internal_mic": is_internal,
-            "mic_volume_pct": mic_vol_pct,
-            "background_noise_rms": round(noise_rms, 5),
-            "clipping_zones": clips,
-            "bands": bands_report,
-            "recommendations": unique_recs
-        }
-
-        if not unique_recs:
-            console.print(Panel(
-                "[bold green]✔ Акустический тракт сбалансирован! Резонансов и хрипов на частотах 60–8000 Гц не выявлено.[/bold green]",
-                border_style="green"
-            ))
+            recommendations.append(f"Зафиксировано {clips} зон жесткого клиппинга. Уменьшите громкость микрофона в KDE на 15–20%.")
+        if high_freq_overload:
+            recommendations.append("Сильный перегруз на высоких частотах (1–8 кГц): снизьте уровень записи до 40–55%.")
+        if low_freq_rattle:
+            recommendations.append("Обнаружен резонанс на низах (60–250 Гц): включите High-pass фильтр на 130 Гц ([d] или EasyEffects).")
+        if noise_pct >= 12:
+            recommendations.append(f"Повышенный фоновый шум ({noise_pct}% — слышен вентилятор): включите шумодав ([d] или --denoise).")
+        if detect_internal_mic() and not is_denoise_enabled():
+            recommendations.append("Используется встроенный микрофон — включите шумодав ([d]) или подключите внешнюю гарнитуру.")
+        last_sweep_report = {"background_noise_pct": noise_pct, "clipping_zones": clips, "bands": bands_summary, "recommendations": recommendations}
+        if not recommendations:
+            console.print(Panel("[bold green]✔ Акустический тракт сбалансирован! Хрипов не выявлено.[/bold green]", border_style="green"))
         else:
-            rec_text = "\n".join([f"  • {r}" for r in unique_recs])
-            console.print(Panel(
-                f"[bold yellow]Диагноз АЧХ и рекомендации по настройке:[/bold yellow]\n{rec_text}",
-                border_style="yellow"
-            ))
-
-        prompt_post = (
-            "\n[bold cyan]\\[r][/bold cyan] Повторить тест  |  [bold cyan]\\[j][/bold cyan] Сохранить отчет  |  [bold cyan]\\[m / Enter][/bold cyan] На главный экран  |  [bold cyan]\\[q][/bold cyan] Выход: "
-            if from_menu else
-            "\n[bold cyan]\\[r][/bold cyan] Повторить тест  |  [bold cyan]\\[j][/bold cyan] Сохранить отчет  |  [bold cyan]\\[q / Enter][/bold cyan] Выход: "
-        )
-        action = wait_action(prompt_post, allow_repeat=True)
-        if action == "repeat":
-            first_run = False
+            console.print(Panel("[bold yellow]Рекомендации:[/bold yellow]\n" + "\n".join([f"  • {r}" for r in recommendations]), border_style="yellow"))
+        if from_menu:
+            end_prompt = r"\n[bold cyan]\[r][/bold cyan] Повтор  |  [bold cyan]\[d][/bold cyan] Шумодав  |  [bold cyan]\[j][/bold cyan] Отчет  |  [bold cyan]\[m / Enter][/bold cyan] Меню  |  [bold cyan]\[q][/bold cyan] Выход: "
+            allowed_end = {"r", "к", "d", "в", "j", "о", "m", "ь", "\r", "\n", "q", "й"}
+        else:
+            end_prompt = r"\n[bold cyan]\[r][/bold cyan] Повтор  |  [bold cyan]\[j][/bold cyan] Отчет  |  [bold cyan]\[q / Enter][/bold cyan] Выход: "
+            allowed_end = {"r", "к", "j", "о", "\r", "\n", "q", "й"}
+        act = read_single_key(end_prompt, allowed=allowed_end)
+        if act in ("r", "к"): continue
+        if act in ("d", "в") and from_menu:
+            toggle_denoise(interactive=True)
             continue
-        break
+        if act in ("j", "о"):
+            saved_path = export_json_report()
+            console.print(f"[bold green]✔ Отчет сохранен:[/bold green] [cyan]{os.path.basename(saved_path)}[/cyan]")
+            time.sleep(1.2)
+            continue
+        if act in ("q", "й") or not from_menu: return "quit"
+        return "menu"
 
-
-def interactive_dashboard_home():
-    """Главный экран: сразу отображает дашборд всей цепочки и панель быстрых действий внизу."""
-    last_saved_msg = None
+def interactive_dashboard():
+    last_saved_msg = ""
     while True:
         console.clear()
         console.print(build_dashboard(is_live=False))
-
         if last_saved_msg:
-            console.print(Panel(last_saved_msg, border_style="green"))
-            last_saved_msg = None
-
-        nav_panel = Panel(
-            "[bold cyan]\\[1 / r][/bold cyan] Обновить   "
-            "[bold cyan]\\[2][/bold cyan] Живой мониторинг   "
-            "[bold cyan]\\[3][/bold cyan] Автоисправление (FIX)   "
-            "[bold cyan]\\[4][/bold cyan] Частотный тест (SWEEP)   "
-            "[bold cyan]\\[j][/bold cyan] Сохранить отчет   "
-            "[bold cyan]\\[q][/bold cyan] Выход",
-            title="[bold]Действия[/bold]",
-            border_style="cyan"
-        )
-        console.print(nav_panel)
-
-        choice = read_single_key(
-            "Нажмите клавишу действия: ",
-            allowed={"1", "2", "3", "4", "0", "q", "й", "r", "к", "j", "о", "\r", "\n"}
-        )
-
-        if choice in ("1", "r", "к", "\r", "\n"):
-            continue
+            console.print(last_saved_msg)
+            last_saved_msg = ""
+        console.print(Panel(
+            r"[bold cyan]\[1 / r][/bold cyan] Обновить   [bold cyan]\[2][/bold cyan] Живой мониторинг   [bold cyan]\[3][/bold cyan] FIX   [bold cyan]\[4][/bold cyan] SWEEP   [bold cyan]\[d][/bold cyan] Шумодав   [bold cyan]\[j][/bold cyan] JSON   [bold cyan]\[q][/bold cyan] Выход",
+            title="[bold]Управление[/bold]", border_style="cyan", box=box.ROUNDED
+        ))
+        choice = read_single_key("Выберите действие: ", allowed={"1", "r", "к", "2", "3", "4", "d", "в", "j", "о", "q", "й", "0"})
+        if choice in ("1", "r", "к"): continue
         elif choice == "2":
-            run_live_monitor(exit_on_q=False)
+            if run_live_monitor(standalone=False) == "quit": break
         elif choice == "3":
             apply_fixes()
-            wait_action()
+            res = wait_action()
+            if res == "quit": break
+            elif res == "json": last_saved_msg = f"[bold green]✔ Отчет сохранен:[/bold green] [cyan]{os.path.basename(export_json_report())}[/cyan]"
         elif choice == "4":
-            run_acoustic_test(from_menu=True)
+            if run_acoustic_test(from_menu=True) == "quit": break
+        elif choice in ("d", "в"):
+            toggle_denoise(interactive=True)
+            res = wait_action()
+            if res == "quit": break
+            elif res == "json": last_saved_msg = f"[bold green]✔ Отчет сохранен:[/bold green] [cyan]{os.path.basename(export_json_report())}[/cyan]"
         elif choice in ("j", "о"):
-            filename, abs_path = export_diagnostic_file(quiet=True)
-            if filename and abs_path:
-                last_saved_msg = (
-                    f"[bold green]✔ Отчет сохранен в файл:[/bold green] [cyan]{filename}[/cyan]\n"
-                    f"[dim]Путь: {abs_path} (скрытый файл, просмотр: ls -la)[/dim]"
-                )
-        elif choice in ("0", "q", "й"):
-            console.print("[cyan]Завершение работы.[/cyan]")
-            break
-
+            last_saved_msg = f"[bold green]✔ Отчет сохранен:[/bold green] [cyan]{os.path.basename(export_json_report())}[/cyan]"
+        elif choice in ("0", "q", "й"): break
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(prog="soundcheck", description="Единый инструмент диагностики и настройки звука в Linux")
-    parser.add_argument("--check", action="store_true", help="Разовый вывод дашборда и выход")
-    parser.add_argument("--live", action="store_true", help="Сразу запустить живой мониторинг")
-    parser.add_argument("--fix", action="store_true", help="Сразу применить автоисправления")
-    parser.add_argument("--sweep", action="store_true", help="Сразу запустить частотный тест динамиков и микрофона")
-    parser.add_argument("-j", "--json", "--export", action="store_true", help="Сохранить скрытый файл отчета (.ОС_Звук_ID_Плата.json) и выйти")
+    parser = argparse.ArgumentParser(description="Диагностика, шумоподавление и настройка звука в Linux")
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--live", action="store_true")
+    parser.add_argument("--fix", action="store_true")
+    parser.add_argument("--sweep", action="store_true")
+    parser.add_argument("--denoise", action="store_true")
+    parser.add_argument("-j", "--json", action="store_true")
     args = parser.parse_args()
-
-    if args.json:
-        export_diagnostic_file()
-    elif args.check:
-        console.print(build_dashboard(is_live=False))
-    elif args.live:
-        run_live_monitor(exit_on_q=True)
-    elif args.fix:
-        apply_fixes()
-    elif args.sweep:
-        run_acoustic_test(from_menu=False)
-    else:
-        interactive_dashboard_home()
+    try:
+        if args.json: console.print(f"[bold green]✔ Отчет сохранен:[/bold green] [cyan]{os.path.basename(export_json_report())}[/cyan]")
+        elif args.check: console.print(build_dashboard(is_live=False))
+        elif args.live: run_live_monitor(standalone=True)
+        elif args.fix: apply_fixes()
+        elif args.sweep: run_acoustic_test(from_menu=False)
+        elif args.denoise: toggle_denoise(interactive=False)
+        else: interactive_dashboard()
+    except KeyboardInterrupt:
+        sys.exit(0)
