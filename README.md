@@ -34,6 +34,23 @@
 
 ---
 
+### ⚡ Быстрая установка (всё в одной команде)
+
+Установщик сам определит дистрибутив, поставит зависимости (`rich`, `pipewire-utils`, `alsa-utils`), скачает скрипт и положит его в `/usr/local/bin/soundcheck` (или в `~/.local/bin` без прав администратора). Если скрипт уже лежит рядом с `install.sh` — установка пройдёт без сети.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/artetk/soundcheck/main/install.sh -o /tmp/install.sh && bash /tmp/install.sh
+```
+
+Флаги установщика:
+```bash
+bash /tmp/install.sh --no-plugins   # пропустить установку LADSPA-плагинов шумодава
+```
+
+После установки просто запустите `soundcheck` из любого места. Шумодав включается клавишей `d` (или `soundcheck --denoise`) — плагины DeepFilterNet/RNNoise установщик подтянет автоматически для вашего дистрибутива, за подробностями — [DENOISE_GUIDE.md](DENOISE_GUIDE.md).
+
+---
+
 ### 📦 Установка зависимостей и LADSPA-фильтров
 
 Для работы интерфейса и утилит звука требуются `python3-module-rich`, `pipewire-utils` и `alsa-utils`. Для работы нейросетевого шумодава рекомендуется установить плагин **DeepFilterNet** (`ladspa-deepfilternet-plugins`) или **RNNoise** (`ladspa-noise-suppression-for-voice`).
@@ -60,11 +77,13 @@ sudo apt install -y python3-rich pipewire-bin wireplumber alsa-utils
 
 ---
 
-### 🚀 Установка утилиты `soundcheck`
+### 🚀 Ручная установка утилиты `soundcheck`
+
+Если предпочитаете поставить вручную (вместо быстрой установки выше):
 
 ```bash
 chmod +x soundcheck
-su -c "mv soundcheck /usr/local/bin/soundcheck && chmod +x /usr/local/bin/soundcheck"
+su -c "mv soundcheck /usr/local/bin/soundcheck && chmod 755 /usr/local/bin/soundcheck"
 ```
 *(Для дистрибутивов с `sudo`: `sudo mv soundcheck /usr/local/bin/soundcheck`).*
 
@@ -124,6 +143,21 @@ A Python console TUI utility powered by `rich` to diagnose, fix, denoise, and ac
 * **PipeWire Filter-Chain Denoiser (`--denoise` / `d` key):** Creates a `High-pass 120 Hz ➔ DeepFilterNet / RNNoise` virtual microphone visible in KDE Plasma 6 (`node.virtual = false`, `priority.session = 2000`). See [DENOISE_GUIDE.md](DENOISE_GUIDE.md) for details.
 * **Acoustic Frequency Sweep Test (`--sweep`):** Plays a `60 Hz – 8 kHz` sine sweep while recording via the physical mic to measure background noise, plot frequency response, and detect chassis resonance.
 * **JSON Hardware Snapshot (`-j` / `j` key):** Exports diagnostics to `.<OS>_<Codec>_<PCI/USB_ID>_<Motherboard>.json`.
+
+### ⚡ Quick Install (one-liner)
+
+The installer detects your distro, installs dependencies (`rich`, `pipewire-utils`, `alsa-utils`), downloads the script and puts it into `/usr/local/bin/soundcheck` (or `~/.local/bin` without root). If `soundcheck.py` sits next to `install.sh`, the install runs offline.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/artetk/soundcheck/main/install.sh -o /tmp/install.sh && bash /tmp/install.sh
+```
+
+Installer flags:
+```bash
+bash /tmp/install.sh --no-plugins   # skip LADSPA denoiser plugin installation
+```
+
+After that just run `soundcheck` anywhere. Enable the denoiser with the `d` key (or `soundcheck --denoise`); the installer fetches DeepFilterNet/RNNoise plugins for your distro automatically — see [DENOISE_GUIDE.md](DENOISE_GUIDE.md) for details.
 
 ### 📄 License
 MIT License — see [LICENSE](LICENSE) for details.
