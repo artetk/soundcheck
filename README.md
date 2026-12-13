@@ -5,7 +5,7 @@
 ---
 
 <a name="русский"></a>
-## 🇷🇺 Русский
+## Русский
 
 Консольный диагностический комбайн на Python с TUI-интерфейсом (`rich`), созданный для быстрого поиска и устранения хрипов, треска, гула вентиляторов и перегруза динамиков и микрофона на ноутбуках и мини-ПК в современных дистрибутивах Linux (ALT Linux, Arch, Fedora, Debian/Ubuntu с **PipeWire**, **WirePlumber 0.5+** и **KDE Plasma 6**).
 
@@ -23,7 +23,7 @@
    * обнуляет аппаратные регуляторы `Mic Boost` / `Internal Mic Boost` в ALSA;
    * опционально отключает энергосбережение чипа в ядре (`snd_hda_intel power_save=0`).
 4. **Нейросетевой шумодав без фоновых окон (`--denoise` / клавиша `d`):**
-   Встраивается напрямую в звуковой сервер PipeWire (`libpipewire-module-filter-chain`) и создает виртуальный микрофон `Clean Mic` с последовательной обработкой:
+   Поднимает в звуковой сервере PipeWire модуль цепочки фильтров (`libpipewire-module-filter-chain`) и создает виртуальный микрофон `Clean Mic` с последовательной обработкой:
    `[Встроенный микрофон] ➔ [High-pass 120 Гц (срез гула кулера)] ➔ [DeepFilterNet / RNNoise] ➔ [Clean Mic]`
    Подробная инструкция по выбору плагина под процессор и дистрибутив приведена в [DENOISE_GUIDE.md](DENOISE_GUIDE.md).
 5. **Акустический частотный тест (`--sweep` / клавиша `4`):**
@@ -48,13 +48,13 @@ exit
 
 #### В Arch Linux:
 ```bash
-sudo pacman -S python-rich pipewire alsa-utils deepfilternet noise-suppression-for-voice
+sudo pacman -S python-rich pipewire wireplumber alsa-utils deepfilternet noise-suppression-for-voice
 ```
 
 #### В Debian / Ubuntu:
 ```bash
 sudo apt update
-sudo apt install -y python3-rich pipewire-bin alsa-utils
+sudo apt install -y python3-rich pipewire-bin wireplumber alsa-utils
 ```
 *(Инструкция по установке LADSPA-плагинов в Debian/Ubuntu/Fedora приведена в [DENOISE_GUIDE.md](DENOISE_GUIDE.md)).*
 
@@ -106,21 +106,21 @@ soundcheck -j         # Сформировать диагностический 
 | **Проверка цепочки** | Ручной запуск `alsa-info.sh`, `pw-top`, `wpctl status` | **Единый TUI-дашборд** с проверкой 4 звеньев за 1 секунду |
 | **Замер уровня и клиппинга** | Открытие `pavucontrol` или `EasyEffects` (требует GUI) | **Встроенный VU-метр** в терминале (`--live`) + кнопки `+`/`-` |
 | **Фиксация 48 кГц и Boost** | Ручное создание `.conf` файлов и правка в `alsamixer` | **Одна кнопка (`3` / `--fix`)** создает конфиги и отключает UCM |
-| **Шумоподавление** | Установка сторонних демонов (`NoiseTorch`) или ручной `filter-chain` | **Одна кнопка (`d` / `--denoise`)** поднимает `DeepFilterNet`/`RNNoise` |
+| **Шумоподавление** | Установка сторонних инструментов (виртуальный микрофон NoiseTorch) или ручной `filter-chain` | **Одна кнопка (`d` / `--denoise`)** поднимает `DeepFilterNet`/`RNNoise` |
 | **Поиск дребезга и АЧХ** | Прогон тонов через `speaker-test` на слух или тяжелый `REW` | **Автоматический Sweep-тест (`4` / `--sweep`)** с графиком АЧХ |
 | **Сбор данных для форума** | Огромный лог `alsa-info.txt` на 2000+ строк | **Компактный JSON-паспорт (`j` / `-j`)** с именем из ОС, кодека и ID |
 
 ---
 
 <a name="english"></a>
-## 🇬🇧 English
+## English
 
 A Python console TUI utility powered by `rich` to diagnose, fix, denoise, and acoustically calibrate crackling, distortion, fan noise, and volume clipping in laptop and mini-PC speakers and microphones on modern Linux distributions (ALT Linux, Arch, Fedora, Debian/Ubuntu with **PipeWire**, **WirePlumber 0.5+**, and **KDE Plasma 6**).
 
 ### ✨ Key Features
 * **4-Stage Audio Chain Dashboard (`--check`):** Inspects `Hardware/Codec ➔ Kernel/ALSA ➔ PipeWire/WirePlumber ➔ KDE Levels` and highlights unsupported `44100 Hz` rates, HDA power-saving clicks, `Mic Boost` overload, and `XRUNS`.
 * **Live VU Meter (`--live`):** Real-time peak level monitor with clipping detection and instant mic volume adjustment (`+` / `-`).
-* **One-Click Auto-Fix (`--fix`):** Locks `48000 Hz` and `1024` quantum buffer in `~/.config/pipewire/`, disables ALSA UCM auto-boost (`alsa.use-ucm = false`) in `~/.config/wireplumber/`, and resets hardware `Mic Boost` controls.
+* **One-Click Auto-Fix (`--fix`):** Locks `48000 Hz` and `1024` quantum buffer in `~/.config/pipewire/`, disables ALSA UCM auto-boost (`alsa.use-ucm = false`) in `~/.config/wireplumber/`, resets hardware `Mic Boost` controls, and optionally disables HDA power-saving in the kernel (`snd_hda_intel power_save=0`).
 * **PipeWire Filter-Chain Denoiser (`--denoise` / `d` key):** Creates a `High-pass 120 Hz ➔ DeepFilterNet / RNNoise` virtual microphone visible in KDE Plasma 6 (`node.virtual = false`, `priority.session = 2000`). See [DENOISE_GUIDE.md](DENOISE_GUIDE.md) for details.
 * **Acoustic Frequency Sweep Test (`--sweep`):** Plays a `60 Hz – 8 kHz` sine sweep while recording via the physical mic to measure background noise, plot frequency response, and detect chassis resonance.
 * **JSON Hardware Snapshot (`-j` / `j` key):** Exports diagnostics to `.<OS>_<Codec>_<PCI/USB_ID>_<Motherboard>.json`.
