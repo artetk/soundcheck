@@ -74,6 +74,16 @@ soundcheck --sweep   # Run acoustic frequency sweep test directly
 soundcheck -j        # Export hidden diagnostic JSON file and exit
 ```
 
+### ⚖️ Comparison with Standard Linux Audio Tools
+
+| Task | Standard Linux Utilities | `soundcheck` |
+|---|---|---|
+| **Full Chain Inspection** | Manually running `alsa-info.sh`, `pw-top`, `wpctl status` and parsing logs | **Single TUI dashboard** with color-coded status for all 4 stages in 1 second |
+| **Input Level & Clipping Check** | Opening GUI mixers (`pavucontrol`, `EasyEffects`) | **Built-in TUI VU meter** in terminal (`--live`) + live `+`/`-` gain control |
+| **Fixing 48 kHz & Mic Boost** | Manually writing `.conf` files for PipeWire/WirePlumber + tweaking `alsamixer` | **One-key fix (`3` / `--fix`)** writes configs & disables UCM auto-boost |
+| **Rattle & Frequency Response** | Playing manual tones via `speaker-test` by ear or installing heavy `REW` | **Automated Sweep test (`4` / `--sweep`)** with frequency chart & EQ tips |
+| **System Report for Debugging** | Huge 2000+ line `alsa-info.txt` text dump | **Compact JSON snapshot (`j` / `-j`)** named with OS, codec, ID & board |
+
 ### 🔍 Tested Hardware
 * **CHUWI Hi10 X1** (Intel Alder Lake-N PCH `[8086:54c8]`, Realtek ALC269VC)
 * **ASUS X550LB** (Intel Haswell, Realtek ALC3236)
@@ -153,5 +163,33 @@ soundcheck --sweep   # Запустить акустический частот�
 soundcheck -j        # Сформировать диагностический JSON-файл и выйти
 ```
 
+### 🛠️ Ручная диагностика штатными утилитами и сравнение с `soundcheck`
+
+Если нужно проверить конкретный участок звуковой цепи без запуска скрипта, в Linux используются следующие стандартные утилиты:
+
+1. **Ядро и драйвер ALSA (`alsa-info.sh`, `alsamixer`, `arecord`):**
+   * `alsa-info.sh --no-upload` — собирает полный текстовый дамп драйверов и кодеков в `/tmp/alsa-info.txt.*`.
+   * `arecord -D hw:0,0 --dump-hw-params -d 1 /dev/null` — показывает реальные частоты дискретизации, поддерживаемые АЦП микрофона.
+   * `alsamixer` (клавиши `F6` ➔ выбор карты, `F4` ➔ запись) — ручной сброс `Mic Boost` в `0` с сохранением через `sudo alsactl store`.
+2. **Звуковой сервер PipeWire (`pw-top`, `pw-metadata`):**
+   * `pw-top` — монитор реального времени: позволяет отследить текущую частоту (`RATE`), размер буфера (`QUANT`) и счетчик разрывов потока (`ERR` / xruns).
+   * `pw-metadata -n settings 0 clock.force-rate 48000` — временная фиксация частоты до перезагрузки.
+3. **Проверка динамиков и эквализация (`speaker-test`, `EasyEffects`):**
+   * `speaker-test -c 2 -t sine -f 150 -l 2` — подача синуса `150 Гц` по каналам для поиска дребезга корпуса на слух.
+   * `EasyEffects` — графический процессор для финального среза низких частот (`High-pass 120–130 Гц`), шумоподавления и лимитера.
+
+#### Сравнительная таблица
+
+| Задача | Штатные инструменты Linux | Скрипт `soundcheck` |
+|---|---|---|
+| **Проверка всей цепочки** | Ручной запуск `alsa-info.sh`, `pw-top`, `wpctl status` и чтение логов | **Единый дашборд** с цветовой индикацией 4 звеньев за 1 секунду |
+| **Замер уровня и клиппинга** | Открытие `pavucontrol` или `EasyEffects` (требует GUI) | **Встроенный TUI VU-метр** прямо в терминале (`--live`) + регулировка `+`/`-` |
+| **Исправление 48 кГц и Mic Boost** | Ручное создание `.conf` файлов для PipeWire/WirePlumber + правки в `alsamixer` | **Одна кнопка (`3` / `--fix`)** создает все конфиги и отключает авто-буст UCM |
+| **Поиск дребезга и АЧХ** | Генерация тонов через `speaker-test` на слух или установка тяжелого `REW` | **Автоматический Sweep-тест (`4` / `--sweep`)** с графиком АЧХ и советами по EQ |
+| **Сбор данных для форума/баг-репорта** | Огромный текстовый файл `alsa-info.txt` на 2000+ строк | **Компактный JSON-паспорт (`j` / `-j`)** с именем из ОС, кодека, ID и мат. платы |
+
 ### 🔍 Проверено на оборудовании
 * **CHUWI Hi10 X1** (Intel Alder Lake-N PCH `[8086:54c8]`, Realtek ALC269VC)
+* **ASUS X550LB** (Intel Haswell, Realtek ALC3236)
+* **Xiaomi RedmiBook 2022** (AMD acp6x DMIC + Conexant CX11880)
+* **Minisforum UM773** (Realtek ALC269VB)
