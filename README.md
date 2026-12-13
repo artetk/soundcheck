@@ -87,7 +87,6 @@ soundcheck -j        # Export hidden diagnostic JSON file and exit
 ### 🔍 Tested Hardware
 * **CHUWI Hi10 X1** (Intel Alder Lake-N PCH `[8086:54c8]`, Realtek ALC269VC)
 
-
 ---
 
 <a name="русский"></a>
