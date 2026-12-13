@@ -2,7 +2,7 @@
 
 Чтобы убрать гул вентиляторов, шипение встроенного микрофона и стук клавиш без запуска фоновых графических окон, используется встроенный в PipeWire модуль цепочки фильтров (`libpipewire-module-filter-chain`) в связке с LADSPA-плагинами нейросетей.
 
-Этот метод создает полноценный виртуальный микрофон на уровне звукового сервера, который автоматически отображается в **KDE Plasma 6**, **GNOME**, **Telegram**, браузерах и **OBS**.
+Этот метод создаёт полноценный виртуальный микрофон на уровне звукового сервера, который автоматически отображается в **KDE Plasma 6**, **GNOME**, **Telegram**, браузерах и **OBS**.
 
 ---
 
@@ -19,54 +19,70 @@
 
 ## 2. Установка LADSPA-плагинов в разных дистрибутивах
 
+После установки плагины должны оказаться в поисковом пути LADSPA: `/usr/lib/ladspa` (Arch), `/usr/lib64/ladspa` (ALT/Fedora) или `/usr/local/lib/ladspa` (Debian/Ubuntu при ручной установке). Проверить можно так:
+
+```bash
+ls /usr/lib*/ladspa/ /usr/local/lib/ladspa/ 2>/dev/null | grep -E "rnnoise|deep_filter"
+```
+
 ### ALT Linux (p11 / Sisyphus / Regular KDE)
+
 Оба плагина доступны из официальных репозиториев (библиотеки устанавливаются в `/usr/lib64/ladspa/`):
+
 ```bash
 su -c "apt-get update && apt-get install -y ladspa-deepfilternet-plugins ladspa-noise-suppression-for-voice"
 ```
 
 ### Arch Linux / Manjaro / EndeavourOS
+
 Пакеты находятся в официальных репозиториях (путь — `/usr/lib/ladspa/`):
+
 ```bash
 sudo pacman -S deepfilternet noise-suppression-for-voice
 ```
 
 ### Fedora
-Плагины устанавливаются из стандартных репозиториев или COPR (путь — `/usr/lib64/ladspa/`):
-```bash
-# RNNoise из стандартного репозитория:
-sudo dnf install -y ladspa-noise-suppression-for-voice
 
-# DeepFilterNet (через репозиторий ycollet/audinux):
+Плагины ставятся из COPR (в официальных репозиториях их нет):
+
+```bash
+# RNNoise (репозиторий lkiesow, пакет называется именно так):
+sudo dnf copr enable -y lkiesow/noise-suppression-for-voice
+sudo dnf install -y ladspa-realtime-noise-suppression-plugin
+
+# DeepFilterNet (репозиторий ycollet/audinux):
 sudo dnf copr enable -y ycollet/audinux
 sudo dnf install -y ladspa-deepfilternet
 ```
 
-### Debian 12/13 / Ubuntu 22.04/24.04 / Linux Mint (x86_64 и ARM64)
-В стандартных репозиториях этих пакетов нет, поэтому готовые `.so`-библиотеки (без внешних зависимостей) копируются в `/usr/local/lib/ladspa/`:
+### Debian 12/13 / Ubuntu 22.04/24.04 / Linux Mint (x86_64)
+
+В стандартных репозиториях этих пакетов нет, поэтому готовые `.so`-библиотеки (без внешних зависимостей) скачиваются с GitHub и копируются в `/usr/local/lib/ladspa/`:
 
 ```bash
 sudo apt update && sudo apt install -y wget unzip
 sudo mkdir -p /usr/local/lib/ladspa
 cd /tmp
 
-# Вариант А: Установка RNNoise (подходит для x86_64 и слабых CPU)
-wget -q https://github.com
+# Вариант А: RNNoise (x86_64):
+wget -q https://github.com/werman/noise-suppression-for-voice/releases/latest/download/linux-rnnoise.zip
 unzip -q linux-rnnoise.zip
 sudo cp linux-rnnoise/ladspa/librnnoise_ladspa.so /usr/local/lib/ladspa/
 
-# Вариант Б: Установка DeepFilterNet (только x86_64)
-wget -q https://github.com -O /tmp/libdeep_filter_ladspa.so
+# Вариант Б: DeepFilterNet (x86_64):
+wget -q https://github.com/Rikorose/DeepFilterNet/releases/latest/download/libdeep_filter_ladspa.so -O /tmp/libdeep_filter_ladspa.so
 sudo cp /tmp/libdeep_filter_ladspa.so /usr/local/lib/ladspa/
 
 rm -rf /tmp/linux-rnnoise* /tmp/libdeep_filter_ladspa.so
 ```
 
+> Если ссылка на `libdeep_filter_ladspa.so` отдаёт 404, возьмите файл вручную со страницы релизов: https://github.com/Rikorose/DeepFilterNet/releases (состав файлов менялся между версиями).
+
 ---
 
 ## 3. Создание цепочки фильтров в PipeWire
 
-Перед тем как голос попадёт в нейросеть, его нужно пропустить через **фильтр высоких частот (`High-pass 120 Гц`)** — это отрежет низкочастотный гул кулера и вибрацию корпуса ноутбука.
+Перед тем как голос попадёт в нейросеть, его нужно пропустить через **фильтр высоких частот (High-pass 120 Гц)** — это отрежет низкочастотный гул кулера и вибрацию корпуса ноутбука.
 
 Создайте конфигурационный файл `~/.config/pipewire/pipewire.conf.d/99-voice-filter.conf` от имени **обычного пользователя** (не `root` и не `sudo`):
 
@@ -74,8 +90,11 @@ rm -rf /tmp/linux-rnnoise* /tmp/libdeep_filter_ladspa.so
 mkdir -p ~/.config/pipewire/pipewire.conf.d/
 ```
 
+В конфигах ниже плагины указаны **по имени** (`plugin = librnnoise_ladspa`), без абсолютного пути: PipeWire ≥ 1.6.3 ищет LADSPA-плагины в стандартных путях и может не принять произвольный абсолютный путь к `.so`. Если у вас **старый PipeWire** (например, Ubuntu 22.04) и плагин не подхватывается по имени — верните полный путь: `/usr/local/lib/ladspa/librnnoise_ladspa.so` (Debian/Ubuntu) или `/usr/lib64/ladspa/...` (ALT/Fedora), `/usr/lib/ladspa/...` (Arch).
+
+> Важно: в **обоих** блоках (`capture.props` и `playback.props`) должны стоять и `audio.channels = 1`, и `audio.position = [ MONO ]`. Без `audio.position` стереомикрофон часто заглушается на 6 дБ или вовсе не подключается к фильтру.
+
 ### Вариант 1: Конфиг для DeepFilterNet (современные x86_64 CPU)
-*Проверьте путь в строке `plugin = ...`: `/usr/lib64/ladspa/` для ALT/Fedora, `/usr/lib/ladspa/` для Arch, `/usr/local/lib/ladspa/` для Debian/Ubuntu.*
 
 ```bash
 cat << 'EOF' > ~/.config/pipewire/pipewire.conf.d/99-voice-filter.conf
@@ -95,7 +114,7 @@ context.modules = [
                     {
                         type   = ladspa
                         name   = deepfilter
-                        plugin = /usr/lib64/ladspa/libdeep_filter_ladspa.so
+                        plugin = libdeep_filter_ladspa
                         label  = deep_filter_mono
                         control = {
                             "Attenuation Limit (dB)" = 80.0
@@ -114,6 +133,7 @@ context.modules = [
                 node.passive   = true
                 audio.rate     = 48000
                 audio.channels = 1
+                audio.position = [ MONO ]
             }
             playback.props = {
                 node.name          = "Clean_Mic_Source"
@@ -124,6 +144,7 @@ context.modules = [
                 priority.session   = 2000
                 audio.rate         = 48000
                 audio.channels     = 1
+                audio.position     = [ MONO ]
             }
         }
     }
@@ -132,7 +153,6 @@ EOF
 ```
 
 ### Вариант 2: Конфиг для RNNoise (слабые ноутбуки, старые Intel/AMD, ARM64)
-*(Аналогично укажите актуальный путь к `librnnoise_ladspa.so` в строке `plugin = ...`).*
 
 ```bash
 cat << 'EOF' > ~/.config/pipewire/pipewire.conf.d/99-voice-filter.conf
@@ -152,10 +172,10 @@ context.modules = [
                     {
                         type   = ladspa
                         name   = rnnoise
-                        plugin = /usr/local/lib/ladspa/librnnoise_ladspa.so
+                        plugin = librnnoise_ladspa
                         label  = noise_suppressor_mono
                         control = {
-                            "VAD Threshold (%)" = 50.0
+                            "VAD Threshold (%)" = 85.0
                         }
                     }
                 ]
@@ -170,6 +190,7 @@ context.modules = [
                 node.passive   = true
                 audio.rate     = 48000
                 audio.channels = 1
+                audio.position = [ MONO ]
             }
             playback.props = {
                 node.name          = "Clean_Mic_Source"
@@ -180,6 +201,7 @@ context.modules = [
                 priority.session   = 2000
                 audio.rate         = 48000
                 audio.channels     = 1
+                audio.position     = [ MONO ]
             }
         }
     }
@@ -187,14 +209,46 @@ context.modules = [
 EOF
 ```
 
+> **VAD Threshold (%) = 85.0** — рекомендуемое значение. Дефолт 50% слабее давит шум между словами; 85–95% даёт заметно более чистый звук (при очень тихом голосе можно снизить до 70–75).
+
 ---
 
 ## 4. Запуск и проверка в системе
 
 Перезапустите пользовательские службы звука (от **обычного пользователя**):
+
 ```bash
 systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
 ```
 
+### Проверка после перезапуска
+
+1. Убедитесь, что появился виртуальный микрофон и модуль загрузился без ошибок:
+
+```bash
+wpctl status | grep -A 5 "Sources:"
+journalctl --user -u pipewire -e --no-pager | tail -20
+```
+
+Если в журнале PipeWire есть строка вроде `can't load LADSPA plugin` или `filter-chain: ... failed` — плагин не найден: проверьте его наличие в путях из раздела 2 и имя в строке `plugin = ...`.
+
+2. Скажите что-нибудь в микрофон и посмотрите уровень:
+
+```bash
+pw-record --list-targets | grep -i clean
+```
+
+Либо откройте **KDE Plasma → Параметры системы → Звук** (или `pavucontrol`) и проследите полосу «Clean Mic» во время речи — она должна двигаться только когда вы говорите.
+
 * **Видимость в KDE Plasma 6 / GNOME:** параметр `node.virtual = false` заставляет виджет трея воспринимать виртуальный микрофон как настоящее физическое устройство, а `priority.session = 2000` автоматически назначает его микрофоном по умолчанию.
 * **Уровни громкости:** виртуальный микрофон `Clean Mic` можно смело ставить на **100%**, при этом сам физический вход звуковой карты перед фильтром рекомендуется держать на уровне **30–55%** с обнулённым `Mic Boost`.
+
+---
+
+## 5. Откат изменений
+
+Если что-то пошло не так — просто удалите конфиг и перезапустите службы:
+
+```bash
+rm ~/.config/pipewire/pipewire.conf.d/99-voice-filter.conf
+systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
