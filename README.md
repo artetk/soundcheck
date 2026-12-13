@@ -86,9 +86,7 @@ soundcheck -j        # Export hidden diagnostic JSON file and exit
 
 ### 🔍 Tested Hardware
 * **CHUWI Hi10 X1** (Intel Alder Lake-N PCH `[8086:54c8]`, Realtek ALC269VC)
-* **ASUS X550LB** (Intel Haswell, Realtek ALC3236)
-* **Xiaomi RedmiBook 2022** (AMD acp6x DMIC + Conexant CX11880)
-* **Minisforum UM773** (Realtek ALC269VB)
+
 
 ---
 
