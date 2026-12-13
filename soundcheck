@@ -532,6 +532,9 @@ def mic_level_worker():
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         time.sleep(0.35)
+        if proc.poll() is not None:
+            mic_peak_pct = -1
+            return
         reset_all_alsa_boosts(preserve_mic_vol=True)
         chunk_size = 2048
         for _ in range(4):
@@ -972,7 +975,7 @@ def analyze_recording(filepath, f_start=60.0, f_end=8000.0):
     noise_rms = math.sqrt(sum((s / 32767.0) ** 2 for s in noise_samples) / max(1, len(noise_samples)))
 
     sweep_samples = samples[int(SAMPLE_RATE * 0.3):]
-    duration = max(0.5, len(sweep_samples) / SAMPLE_RATE)
+    duration = SWEEP_DURATION
 
     k = math.log(f_end / f_start) / duration
     band_peaks = {b[0]: [] for b in BANDS}
@@ -1039,11 +1042,26 @@ def run_acoustic_test(from_menu=False):
         console.print("[bold green]▶ Идет замер фона (0.3 сек) и частотный прогон (5 сек)...[/bold green]")
         rec_proc = subprocess.Popen(rec_cmd, stderr=subprocess.DEVNULL)
         time.sleep(0.35)
+        if rec_proc.poll() is not None:
+            console.print("[bold red]Запись не удалась: рекордер не смог открыть микрофон "
+                          "(занят другим приложением или нет доступа).[/bold red]")
+            os.remove(play_path)
+            os.remove(rec_path)
+            time.sleep(1.5)
+            continue
         subprocess.run(play_cmd, stderr=subprocess.DEVNULL)
         time.sleep(0.2)
         rec_proc.terminate()
         rec_proc.wait()
-        peaks, rms_vals, clips, noise_rms = analyze_recording(rec_path)
+        try:
+            peaks, rms_vals, clips, noise_rms = analyze_recording(rec_path)
+        except (EOFError, wave.Error):
+            console.print("[bold red]Запись не удалась — файл пустой или повреждён. "
+                          "Проверьте, не занят ли микрофон другим приложением.[/bold red]")
+            os.remove(play_path)
+            os.remove(rec_path)
+            time.sleep(1.5)
+            continue
         os.remove(play_path)
         os.remove(rec_path)
         noise_pct = min(100, int(noise_rms * 100 * 3))
