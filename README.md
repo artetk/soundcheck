@@ -34,6 +34,17 @@
 
 ---
 
+### ⚡ Быстрая установка
+
+```bash
+curl -L https://raw.githubusercontent.com/artetk/soundcheck/main/install.sh -o install.sh
+bash install.sh
+```
+
+Установщик сам определит дистрибутив, поставит зависимости и LADSPA-плагины, скопирует скрипт в `/usr/local/bin` (или в `~/.local/bin` без прав root) и настроит команду `soundcheck`. Чтобы поставить без нейросетевых плагинов: `bash install.sh --no-plugins`.
+
+---
+
 ### 📦 Установка зависимостей и LADSPA-фильтров
 
 Для работы интерфейса и утилит звука требуются `python3-module-rich`, `pipewire-utils` и `alsa-utils`. Для работы нейросетевого шумодава рекомендуется установить плагин **DeepFilterNet** (`ladspa-deepfilternet-plugins`) или **RNNoise** (`ladspa-noise-suppression-for-voice`).
@@ -60,51 +71,52 @@ sudo apt install -y python3-rich pipewire-bin wireplumber alsa-utils
 
 ---
 
-### ⚡ Быстрая установка
-
-Скачайте репозиторий и запустите установщик — он сам поставит зависимости, скачает скрипт и пропишет команду `soundcheck`:
-
-```bash
-git clone https://github.com/artetk/soundcheck.git && cd soundcheck
-bash install.sh
-```
-
-Установщик ищет права в таком порядке: симлинк в `/usr/local/bin` (через `sudo`/`su`) → копия в `~/.local/bin` с добавлением в `PATH` → алиас в `~/.bashrc`. Флаг `--no-plugins` пропускает установку LADSPA-плагинов.
-
 ### 🚀 Ручная установка
 
-Вместо быстрой установки выше можно положить скрипт вручную:
+Вместо быстрой установки выше можно установить скрипт вручную.
 
+#### Дистрибутивы с `sudo` (Arch, Fedora, Debian/Ubuntu):
 ```bash
-chmod 755 soundcheck.py
-su -c "mv soundcheck.py /usr/local/bin/soundcheck"
+sudo install -m 755 soundcheck.py /usr/local/bin/soundcheck
 ```
-*(Для дистрибутивов с `sudo`: `sudo install -m 755 soundcheck.py /usr/local/bin/soundcheck`).*
+
+#### ALT Linux (через `su -c`):
+```bash
+su -c "install -m 755 soundcheck.py /usr/local/bin/soundcheck"
+```
+
+#### Без прав root:
+```bash
+mkdir -p ~/.local/bin
+install -m 755 soundcheck.py ~/.local/bin/soundcheck
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+source ~/.bashrc
+```
+
+Проверка после установки:
+```bash
+command -v soundcheck && soundcheck --check
+```
 
 ---
 
 ### 🗑 Удаление
 
-Удаление зависит от того, как была выполнена установка — проверьте оба варианта:
-
 ```bash
-# Сам скрипт (симлинк или копия — одна из команд сработает):
+# 1. Удалить сам скрипт (смотрите, куда он был установлен)
 sudo rm -f /usr/local/bin/soundcheck
 rm -f ~/.local/bin/soundcheck
 
-# Алиас из ~/.bashrc (если install.sh его добавлял):
-sed -i '/alias soundcheck=/d' ~/.bashrc && source ~/.bashrc
-```
+# 2. Убрать алиас, если добавляли в ~/.bashrc
+sed -i '/alias soundcheck=/d' ~/.bashrc
 
-Конфиги, которые скрипт мог создать во время работы (исправления `--fix` и шумодав `--denoise`), удаляются так:
-
-```bash
+# 3. Убрать конфиги, созданные --fix / --denoise (опционально)
 rm -f ~/.config/pipewire/pipewire.conf.d/99-*.conf
 rm -f ~/.config/wireplumber/*.conf.d/99-*.conf
 systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
 ```
 
-*(Установленные зависимости — `rich`, `pipewire-utils`, `alsa-utils` и LADSPA-плагины — можно не удалять: они безвредны и могут понадобиться другим программам.)*
+Установленные зависимости (`pipewire`, `alsa-utils`, `rich`, LADSPA-плагины) удалять не обязательно — они безопасны и могут пригодиться другим программам.
 
 ---
 
@@ -163,28 +175,29 @@ A Python console TUI utility powered by `rich` to diagnose, fix, denoise, and ac
 * **Acoustic Frequency Sweep Test (`--sweep`):** Plays a `60 Hz – 8 kHz` sine sweep while recording via the physical mic to measure background noise, plot frequency response, and detect chassis resonance.
 * **JSON Hardware Snapshot (`-j` / `j` key):** Exports diagnostics to `.<OS>_<Codec>_<PCI/USB_ID>_<Motherboard>.json`.
 
-### 🗑 Uninstall
-
-Depending on how the tool was installed, remove it with:
-
+### ⚡ Quick Install
 ```bash
-# The script itself (symlink or copy — one of these will apply):
-sudo rm -f /usr/local/bin/soundcheck
-rm -f ~/.local/bin/soundcheck
+curl -L https://raw.githubusercontent.com/artetk/soundcheck/main/install.sh -o install.sh
+bash install.sh
+```
+The installer detects your distro, installs dependencies and LADSPA plugins, and sets up the `soundcheck` command. Use `bash install.sh --no-plugins` to skip neural noise-suppression plugins.
 
-# The alias from ~/.bashrc (if added by install.sh):
-sed -i '/alias soundcheck=/d' ~/.bashrc && source ~/.bashrc
+### 🚀 Manual Install
+```bash
+sudo install -m 755 soundcheck.py /usr/local/bin/soundcheck
+# ALT Linux (no sudo by default):
+su -c "install -m 755 soundcheck.py /usr/local/bin/soundcheck"
 ```
 
-Config files created by the `--fix` and `--denoise` modes can be removed as well:
-
+### 🗑 Uninstall
 ```bash
+sudo rm -f /usr/local/bin/soundcheck
+rm -f ~/.local/bin/soundcheck
+sed -i '/alias soundcheck=/d' ~/.bashrc
 rm -f ~/.config/pipewire/pipewire.conf.d/99-*.conf
 rm -f ~/.config/wireplumber/*.conf.d/99-*.conf
 systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
 ```
-
-*(Installed dependencies — `rich`, `pipewire-utils`, `alsa-utils`, LADSPA plugins — are harmless to keep and may be used by other applications.)*
 
 ### 📄 License
 MIT License — see [LICENSE](LICENSE) for details.
