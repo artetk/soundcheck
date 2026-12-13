@@ -235,8 +235,12 @@ journalctl --user -u pipewire -e --no-pager | tail -20
 2. Скажите что-нибудь в микрофон и посмотрите уровень:
 
 ```bash
-pw-record --list-targets | grep -i clean
+wpctl status | grep -i clean
+# или напрямую через PipeWire:
+pw-cli ls Node | grep -i "Clean Mic"
 ```
+
+> Примечание: опции `--list-targets` у `pw-record`/`pw-cat` больше нет — она существовала только до libpipewire 0.3.50 и была удалена в 0.3.51. Для проверки устройств используйте `wpctl` или `pw-cli` из команд выше.
 
 Либо откройте **KDE Plasma → Параметры системы → Звук** (или `pavucontrol`) и проследите полосу «Clean Mic» во время речи — она должна двигаться только когда вы говорите.
 
@@ -252,3 +256,4 @@ pw-record --list-targets | grep -i clean
 ```bash
 rm ~/.config/pipewire/pipewire.conf.d/99-voice-filter.conf
 systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
+```
