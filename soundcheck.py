@@ -17,6 +17,7 @@ import select
 import termios
 import tempfile
 import argparse
+import shlex
 import threading
 import subprocess
 from datetime import datetime
@@ -63,6 +64,88 @@ def run_cmd(cmd, timeout=3):
 
 def has_tool(name):
     return shutil.which(name) is not None
+
+_PRIV = {"method": None, "sudo_nopass": None}
+
+def privilege_method():
+    """Определяет доступный способ повышения прав (результат кэшируется).
+
+    Универсальный порядок: root -> sudo -> pkexec -> su. None — не найдено.
+    """
+    if _PRIV["method"] is None:
+        if os.geteuid() == 0:
+            _PRIV["method"] = "root"
+        elif has_tool("sudo"):
+            _PRIV["method"] = "sudo"
+        elif has_tool("pkexec"):
+            _PRIV["method"] = "pkexec"
+        elif has_tool("su"):
+            _PRIV["method"] = "su"
+    return _PRIV["method"]
+
+def privilege_label():
+    """Имя метода для подсказок в интерфейсе."""
+    return privilege_method() or "с правами root"
+
+def privilege_setup_hint():
+    """Одноразовая подсказка, как настроить sudo для текущего пользователя."""
+    group = "sudo" if has_tool("apt-get") else "wheel"
+    console.print("[yellow]Подсказка (настройка один раз): разрешите текущему пользователю sudo:[/yellow]")
+    console.print(f"[dim]  su -[/dim]")
+    console.print(f"[dim]  apt-get install sudo   # если пакет sudo ещё не установлен[/dim]")
+    console.print(f"[dim]  usermod -aG {group} <ваш_логин>[/dim]")
+    console.print(f"[dim]  затем перезапустите сессию (выйдите и войдите заново)[/dim]")
+
+def manual_privileged_cmd(cmd):
+    """Готовая команда для ручного запуска с повышением прав."""
+    m = privilege_method()
+    if m == "pkexec":
+        return f"pkexec sh -c {shlex.quote(cmd)}"
+    if m == "su":
+        return f"su -c {shlex.quote(cmd)}"
+    return f"sudo sh -c {shlex.quote(cmd)}"
+
+def run_root(cmd, timeout=None):
+    """Выполняет команду с правами root.
+
+    Универсальный порядок: если скрипт уже под root — напрямую; затем sudo
+    (сначала быстрая попытка без пароля через 'sudo -n', при необходимости —
+    с запросом пароля текущего пользователя); затем pkexec (графический
+    диалог, актуально для KDE Plasma 6); su — крайний резерв, когда ни
+    sudo, ни pkexec не установлены. Возвращает код возврата (0 — успех).
+    """
+    method = privilege_method()
+    if method == "root":
+        argv, use_shell = [cmd], True
+    elif method == "sudo":
+        if _PRIV["sudo_nopass"] is None:
+            try:
+                probe = subprocess.run(["sudo", "-n", "true"], text=True,
+                                       capture_output=True, timeout=5)
+                _PRIV["sudo_nopass"] = (probe.returncode == 0)
+            except Exception:
+                _PRIV["sudo_nopass"] = False
+        if _PRIV["sudo_nopass"]:
+            argv, use_shell = ["sudo", "-n", "sh", "-c", cmd], False
+        else:
+            argv, use_shell = ["sudo", "sh", "-c", cmd], False
+    elif method == "pkexec":
+        argv, use_shell = ["pkexec", "sh", "-c", cmd], False
+    elif method == "su":
+        argv, use_shell = ["su", "-c", shlex.quote(cmd)], False
+    else:
+        console.print("[bold red]Не найден ни sudo, ни pkexec, ни su — команда выполнена не будет.[/bold red]")
+        privilege_setup_hint()
+        return 1
+    try:
+        res = subprocess.run(argv, shell=use_shell, text=True, timeout=timeout)
+        return res.returncode if res.returncode is not None else 1
+    except subprocess.TimeoutExpired:
+        console.print("[red]Команда с повышением прав превысила таймаут.[/red]")
+        return 1
+    except Exception as e:
+        console.print(f"[red]Ошибка запуска с повышением прав: {e}[/red]")
+        return 1
 
 def restart_pipewire_stack():
     run_cmd("systemctl --user reset-failed pipewire.service pipewire-pulse.service wireplumber.service 2>/dev/null")
@@ -217,12 +300,16 @@ def toggle_denoise(interactive=True):
         console.print("[yellow]Нейросетевые LADSPA-плагины (DeepFilterNet / RNNoise) не найдены в системе.[/yellow]")
         if has_tool("apt-get"):
             ch = read_single_key(
-                r"Установить [cyan]ladspa-deepfilternet-plugins[/cyan] через 'su -'? [bold cyan]\[y / n][/bold cyan]: ",
+                rf"Установить [cyan]ladspa-deepfilternet-plugins[/cyan] через '{privilege_label()}'? [bold cyan]\[y / n][/bold cyan]: ",
                 allowed={"y", "н", "n", "т", "\r", "\n"}
             )
             if ch in ("y", "н"):
-                os.system("su - -c 'apt-get update && apt-get install -y ladspa-deepfilternet-plugins'")
-                plugins = find_ladspa_plugins()
+                if run_root("apt-get update && apt-get install -y ladspa-deepfilternet-plugins") == 0:
+                    plugins = find_ladspa_plugins()
+                else:
+                    console.print("[yellow]Установка не удалась — плагин можно поставить вручную (см. DENOISE_GUIDE.md).[/yellow]")
+                    console.print(f"[dim]{manual_privileged_cmd('apt-get update && apt-get install -y ladspa-deepfilternet-plugins')}[/dim]")
+                    privilege_setup_hint()
 
     os.makedirs(os.path.dirname(VOICE_FILTER_CONF), exist_ok=True)
 
@@ -531,10 +618,10 @@ def mic_level_worker():
         return
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        time.sleep(0.35)
         if proc.poll() is not None:
             mic_peak_pct = -1
             return
+        time.sleep(0.35)
         reset_all_alsa_boosts(preserve_mic_vol=True)
         chunk_size = 2048
         for _ in range(4):
@@ -931,13 +1018,17 @@ monitor.alsa.rules = [
             if f.read().strip() != "0":
                 console.print("\n[bold yellow]⚠ Для отключения энергосбережения звуковой карты (power_save=0) и сохранения ALSA нужны права root.[/bold yellow]")
                 ch = read_single_key(
-                    r"Применить системный фикс через 'su -' прямо сейчас? [bold cyan]\[y / n][/bold cyan]: ",
+                    rf"Применить системный фикс через '{privilege_label()}' прямо сейчас? [bold cyan]\[y / n][/bold cyan]: ",
                     allowed={"y", "н", "n", "т", "\r", "\n"}
                 )
                 if ch in ("y", "н"):
                     root_cmd = 'echo "options snd_hda_intel power_save=0 power_save_controller=N" > /etc/modprobe.d/audio_powersave.conf && alsactl store'
-                    os.system(f"su - -c '{root_cmd}'")
-                    console.print("[green]✔[/green] Системный конфиг записан (потребуется перезагрузка для применения опций ядра).")
+                    if run_root(root_cmd) == 0:
+                        console.print("[green]✔[/green] Системный конфиг записан (потребуется перезагрузка для применения опций ядра).")
+                    else:
+                        console.print("[yellow]Не удалось записать системный конфиг. Выполните вручную:[/yellow]")
+                        console.print(f"[dim]{manual_privileged_cmd(root_cmd)}[/dim]")
+                        privilege_setup_hint()
 
     console.print("\n[bold green]✔ Все исправления применены![/bold green]")
 
@@ -1043,11 +1134,8 @@ def run_acoustic_test(from_menu=False):
         rec_proc = subprocess.Popen(rec_cmd, stderr=subprocess.DEVNULL)
         time.sleep(0.35)
         if rec_proc.poll() is not None:
-            console.print("[bold red]Запись не удалась: рекордер не смог открыть микрофон "
-                          "(занят другим приложением или нет доступа).[/bold red]")
-            os.remove(play_path)
-            os.remove(rec_path)
-            time.sleep(1.5)
+            console.print("[bold red]Не удалось начать запись: микрофон занят или недоступен.[/bold red]")
+            os.remove(play_path); os.remove(rec_path)
             continue
         subprocess.run(play_cmd, stderr=subprocess.DEVNULL)
         time.sleep(0.2)
@@ -1056,11 +1144,8 @@ def run_acoustic_test(from_menu=False):
         try:
             peaks, rms_vals, clips, noise_rms = analyze_recording(rec_path)
         except (EOFError, wave.Error):
-            console.print("[bold red]Запись не удалась — файл пустой или повреждён. "
-                          "Проверьте, не занят ли микрофон другим приложением.[/bold red]")
-            os.remove(play_path)
-            os.remove(rec_path)
-            time.sleep(1.5)
+            console.print("[bold red]Запись не удалась (пустой файл) — проверьте, не занят ли микрофон.[/bold red]")
+            os.remove(play_path); os.remove(rec_path)
             continue
         os.remove(play_path)
         os.remove(rec_path)
