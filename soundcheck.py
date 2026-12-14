@@ -221,23 +221,71 @@ def set_mic_volume_pct(pct):
         run_cmd(f"pactl set-source-volume @DEFAULT_SOURCE@ {pct}%")
     return pct
 
-def reset_all_alsa_boosts(preserve_mic_vol=True):
-    saved_vol = get_mic_volume_pct() if preserve_mic_vol else None
+def get_boost_controls():
+    """Возвращает [(card_id, name, values_str)] для всех ALSA-регуляторов Boost.
+
+    Читает РЕАЛЬНУЮ строку значений (': values=...'), а не счётчик каналов
+    из строки типа ('; type=INTEGER,...,values=2,...') — иначе вместо уровня
+    буста показывается число каналов (классическая ловушка на Debian).
+    """
+    result = []
     cards_out = run_cmd("cat /proc/asound/cards")
     card_ids = re.findall(r"^\s*(\d+)\s+\[", cards_out, re.M)
-    reset_count = 0
     for cid in card_ids:
         amixer_out = run_cmd(f"amixer -c {cid} contents")
-        boost_blocks = re.findall(r"name='([^']*Boost[^']*)'.*?values=([\d,]+)", amixer_out, re.S)
-        for bname, vals in boost_blocks:
-            v_list = [x for x in vals.split(",") if x.strip().isdigit()]
-            zero_str = ",".join(["0"] * max(1, len(v_list)))
-            run_cmd(f"amixer -c {cid} cset name='{bname}' {zero_str}")
-            reset_count += 1
+        for block in re.split(r"\n(?=numid=)", amixer_out):
+            m_name = re.search(r"name='([^']*Boost[^']*)'", block)
+            if not m_name:
+                continue
+            m_vals = re.search(r"^\s*:\s*values=(.+)$", block, re.M)
+            if not m_vals:
+                continue
+            result.append((cid, m_name.group(1), m_vals.group(1).strip().strip(",")))
+    return result
+
+
+def wait_wp_ready(timeout=6.0):
+    """Ждёт, пока WirePlumber после рестарта прогрузит карты и допишет восстановление значений."""
+    if not has_tool("wpctl"):
+        time.sleep(2.0)
+        return
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = run_cmd("wpctl status", timeout=4)
+        if "Audio" in st and re.search(r"alsa_(input|output)", st):
+            time.sleep(1.2)
+            return
+        time.sleep(0.4)
+    time.sleep(1.0)
+
+
+def wireplumber_major_minor():
+    out = run_cmd("wpctl --version 2>/dev/null; wireplumber --version 2>/dev/null")
+    m = re.search(r"(\d+)\.(\d+)", out)
+    if m:
+        return (int(m.group(1)), int(m.group(2)))
+    return None
+
+
+def boost_is_raised(vals):
+    v_list = [int(x) for x in vals.split(",") if x.strip().lstrip("-").isdigit()]
+    return any(v != 0 for v in v_list)
+
+
+def reset_all_alsa_boosts(preserve_mic_vol=True):
+    """Сбрасывает все ALSA-регуляторы Boost в 0 (по реальным значениям, не по счётчику каналов)."""
+    saved_vol = get_mic_volume_pct() if preserve_mic_vol else None
+    reset_count = 0
+    for cid, name, vals in get_boost_controls():
+        if not boost_is_raised(vals):
+            continue
+        n_ch = len([x for x in vals.split(",") if x.strip().lstrip("-").isdigit()]) or 1
+        zero_str = ",".join(["0"] * n_ch)
+        run_cmd(f"amixer -c {cid} cset name='{name}' {zero_str}")
+        reset_count += 1
     if preserve_mic_vol and saved_vol is not None:
         set_mic_volume_pct(saved_vol)
     return reset_count
-
 def detect_internal_mic():
     if has_tool("wpctl"):
         out = run_cmd("wpctl inspect @DEFAULT_AUDIO_SOURCE@")
@@ -688,22 +736,16 @@ def check_alsa():
             val = f.read().strip()
         info.append(f"HDA Power Save: {val}")
         if val != "0":
-            issues.append("Включено энергосбережение чипа (power_save=1)")
+            issues.append(f"Включено энергосбережение чипа (power_save={val} с — чип засыпает и щёлкает)")
 
-    cards_out = run_cmd("cat /proc/asound/cards")
-    card_ids = re.findall(r"^\s*(\d+)\s+\[", cards_out, re.M)
-    for cid in card_ids:
-        amixer_out = run_cmd(f"amixer -c {cid} contents")
-        boost_blocks = re.findall(r"name='([^']*Boost[^']*)'.*?values=([\d,]+)", amixer_out, re.S)
-        for name, vals in boost_blocks:
-            clean_vals = vals.strip(",")
-            v_list = [int(x) for x in clean_vals.split(",") if x.isdigit()]
-            if any(v > 2 for v in v_list):
-                issues.append(f"Карта {cid}: '{name}' = {clean_vals} (критический перегруз!)")
-            elif any(v > 0 for v in v_list):
-                info.append(f"Карта {cid}: {name} = {clean_vals} (компенсировано микшером)")
-            else:
-                info.append(f"Карта {cid}: {name} = {clean_vals} (OK)")
+    for cid, name, vals in get_boost_controls():
+        v_list = [int(x) for x in vals.split(",") if x.strip().lstrip("-").isdigit()]
+        if any(v > 2 for v in v_list):
+            issues.append(f"Карта {cid}: '{name}' = {vals} (критический перегруз!)")
+        elif any(v > 0 for v in v_list):
+            info.append(f"Карта {cid}: {name} = {vals} (компенсировано микшером)")
+        else:
+            info.append(f"Карта {cid}: {name} = {vals} (OK)")
 
     status = "OK" if not issues else "ERR"
     return status, info, issues
@@ -987,6 +1029,9 @@ monitor.alsa.rules = [
 ]
 """)
     console.print(f"[green]✔[/green] Создан конфиг WirePlumber (48 кГц + запрет авто-буста UCM): [cyan]{wp_conf}[/cyan]")
+    wpv = wireplumber_major_minor()
+    if wpv and wpv < (0, 5):
+        console.print(f"[yellow]⚠ Обнаружен WirePlumber {wpv[0]}.{wpv[1]}: он НЕ читает wireplumber.conf.d (нужен 0.5+). Правила alsa.use-ucm / soft-mixer применятся только после обновления WirePlumber.[/yellow]")
 
     reset_all_alsa_boosts(preserve_mic_vol=False)
     console.print("[green]✔[/green] Аппаратные регуляторы Mic Boost сброшены в 0")
@@ -1007,28 +1052,69 @@ monitor.alsa.rules = [
     console.print("[green]✔[/green] Уровень микрофона установлен на 55%, программный перегруз динамиков (>100%) снят")
 
     restart_pipewire_stack()
-    time.sleep(0.8)
+    wait_wp_ready()
     reset_all_alsa_boosts(preserve_mic_vol=False)
     set_mic_volume_pct(55)
     console.print("[green]✔[/green] Службы PipeWire и WirePlumber перезапущены, Boost перепроверен")
 
-    ps_path = "/sys/module/snd_hda_intel/parameters/power_save"
-    if os.path.exists(ps_path):
-        with open(ps_path, "r") as f:
-            if f.read().strip() != "0":
-                console.print("\n[bold yellow]⚠ Для отключения энергосбережения звуковой карты (power_save=0) и сохранения ALSA нужны права root.[/bold yellow]")
-                ch = read_single_key(
-                    rf"Применить системный фикс через '{privilege_label()}' прямо сейчас? [bold cyan]\[y / n][/bold cyan]: ",
-                    allowed={"y", "н", "n", "т", "\r", "\n"}
-                )
-                if ch in ("y", "н"):
-                    root_cmd = 'echo "options snd_hda_intel power_save=0 power_save_controller=N" > /etc/modprobe.d/audio_powersave.conf && alsactl store'
-                    if run_root(root_cmd) == 0:
-                        console.print("[green]✔[/green] Системный конфиг записан (потребуется перезагрузка для применения опций ядра).")
-                    else:
-                        console.print("[yellow]Не удалось записать системный конфиг. Выполните вручную:[/yellow]")
-                        console.print(f"[dim]{manual_privileged_cmd(root_cmd)}[/dim]")
-                        privilege_setup_hint()
+    leftover_boosts = [(cid, name, vals) for cid, name, vals in get_boost_controls() if boost_is_raised(vals)]
+    if leftover_boosts:
+        console.print("[yellow]⚠ Часть Boost-регуляторов WirePlumber вернул после рестарта — сбрасываем повторно:[/yellow]")
+        for cid, name, vals in leftover_boosts:
+            n_ch = len([x for x in vals.split(",") if x.strip().lstrip("-").isdigit()]) or 1
+            run_cmd(f"amixer -c {cid} cset name='{name}' " + ",".join(["0"] * n_ch))
+        re_left = [(cid, name, vals) for cid, name, vals in get_boost_controls() if boost_is_raised(vals)]
+        if re_left:
+            for cid, name, vals in re_left:
+                console.print(f"[red]  ✘ Карта {cid}: {name} = {vals} — выполните вручную: amixer -c {cid} cset name='{name}' 0[/red]")
+        else:
+            console.print("[green]✔[/green] Повторный сброс Boost прошёл успешно")
+
+    ps_paths = [p for p in ("/sys/module/snd_hda_intel/parameters/power_save",
+                            "/sys/module/snd_usb_audio/parameters/power_save")
+                if os.path.exists(p)]
+    enabled_ps = []
+    for p in ps_paths:
+        try:
+            with open(p, "r") as f:
+                if f.read().strip() not in ("0", ""):
+                    enabled_ps.append(p)
+        except Exception:
+            pass
+    if enabled_ps:
+        console.print("\n[bold yellow]⚠ Звуковой чип засыпает (power_save ≠ 0) — источник щелчков. Нужны права root: отключим прямо сейчас (runtime) и закрепим навсегда (modprobe.d).[/bold yellow]")
+        ch = read_single_key(
+            rf"Применить системный фикс через '{privilege_label()}' прямо сейчас? [bold cyan]\\[y / n][/bold cyan]: ",
+            allowed={"y", "н", "n", "т", "\r", "\n"}
+        )
+        root_cmd = (
+            'for f in /sys/module/snd_hda_intel/parameters/power_save '
+            '/sys/module/snd_usb_audio/parameters/power_save; do '
+            '[ -f "$f" ] && echo 0 > "$f"; done; '
+            'echo "options snd_hda_intel power_save=0 power_save_controller=N" > /etc/modprobe.d/audio_powersave.conf && alsactl store'
+        )
+        if ch in ("y", "н"):
+            if run_root(root_cmd) == 0:
+                still_on = []
+                for p in ps_paths:
+                    try:
+                        with open(p, "r") as f:
+                            if f.read().strip() != "0":
+                                still_on.append(p)
+                    except Exception:
+                        pass
+                if still_on:
+                    console.print("[yellow]⚠ Runtime-запись не применилась. Выполните вручную:[/yellow]")
+                    console.print(f"[dim]{manual_privileged_cmd(root_cmd)}[/dim]")
+                else:
+                    console.print("[green]✔[/green] Энергосбережение отключено СРАЗУ (без перезагрузки) и закреплено в /etc/modprobe.d/audio_powersave.conf (сохранится после перезагрузки).")
+            else:
+                console.print("[yellow]Не удалось применить. Выполните вручную:[/yellow]")
+                console.print(f"[dim]{manual_privileged_cmd(root_cmd)}[/dim]")
+                privilege_setup_hint()
+        else:
+            console.print("[yellow]Пропущено. Команда для ручного запуска:[/yellow]")
+            console.print(f"[dim]{manual_privileged_cmd(root_cmd)}[/dim]")
 
     console.print("\n[bold green]✔ Все исправления применены![/bold green]")
 
