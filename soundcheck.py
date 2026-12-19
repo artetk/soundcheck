@@ -1,5 +1,24 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
+# soundcheck.py — диагностика и настройка звуковой цепочки Linux
+# (PipeWire / WirePlumber / ALSA / KDE). Совместим с Debian, ALT Linux,
+# Fedora, openSUSE, Arch и другими дистрибутивами.
+#
+# Ключевые исправления совместимости (v2):
+#   * sudo-группа определяется через getent (sudo/wheel), а не по наличию apt-get
+#   * фикс энергосбережения не пишет параметры, которые не подтверждает
+#     `modinfo -F parm` (раньше из-за неизвестного параметра power_save_controller=N
+#     модуль целиком отказывался загружаться — звук пропадал после перезагрузки)
+#   * при --fix скрипт ищет и предлагает удалить сломанные конфиги /etc/modprobe.d
+#   * разбор RATE из dump-hw-params корректно работает с диапазонами (8000-96000)
+#     и списками ([44100, 48000])
+#   * энергосбережение проверяется и у snd_usb_audio
+#   * LADSPA-плагины ищутся в multiarch-каталогах (/usr/lib/x86_64-linux-gnu/ladspa)
+#   * шумодав ставится как noise-suppression-for-voice (реальное имя пакета)
+#   * fallback'и для старых pactl, pw-top без -b; пустой вывод wpctl inspect не ошибка
+#   * WirePlumber-конфиг: audio.allowed-rates = [ 48000 ] (массив)
+#   * рестарт PipeWire безопасен на системах без systemctl
+#   * отсутствие модуля rich не роняет скрипт — печатается команда установки
 
 import os
 import re
@@ -22,14 +41,21 @@ import threading
 import subprocess
 from datetime import datetime
 
-from rich.console import Console, Group
-from rich.panel import Panel
-from rich.table import Table
-from rich.text import Text
-from rich.live import Live
-from rich import box
-
-console = Console()
+try:
+    from rich.console import Console, Group
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+    from rich.live import Live
+    from rich import box
+    console = Console()
+except ImportError:
+    print("Модуль 'rich' не установлен. Установите его одной из команд:")
+    print("  Debian/Ubuntu/ALT:  sudo apt-get install python3-rich")
+    print("  Fedora:             sudo dnf install python3-rich")
+    print("  openSUSE:           sudo zypper install python3-rich")
+    print("  Arch:               sudo pacman -S python-rich")
+    sys.exit(1)
 
 mic_peak_pct = 0
 stop_audio_thread = False
@@ -84,20 +110,52 @@ def privilege_method():
     return _PRIV["method"]
 
 def privilege_label():
-    """Имя метода для подсказок в интерфейсе."""
     return privilege_method() or "с правами root"
+
+def sudo_group_name():
+    """Рабочая sudo-группа дистрибутива: sudo или wheel (ALT, Fedora, Arch).
+
+    Наличие apt-get НЕ означает наличие группы sudo (на ALT Linux группа
+    называется wheel), поэтому проверяем через getent, а не по пакетному
+    менеджеру.
+    """
+    for grp in ("sudo", "wheel"):
+        if run_cmd(f"getent group {grp}"):
+            return grp
+    return "wheel"
+
+def distro_pkg_cmd(pkg):
+    """Универсальная команда установки пакета для текущего дистрибутива."""
+    if has_tool("apt-get"):
+        return f"apt-get install -y {pkg}"
+    if has_tool("dnf"):
+        return f"dnf install -y {pkg}"
+    if has_tool("zypper"):
+        return f"zypper install -y {pkg}"
+    if has_tool("pacman"):
+        return f"pacman -S --noconfirm {pkg}"
+    return None
+
+def distro_pkg_manager():
+    return ("apt-get" if has_tool("apt-get") else
+            "dnf" if has_tool("dnf") else
+            "zypper" if has_tool("zypper") else
+            "pacman" if has_tool("pacman") else None)
+
+def distro_python_rich_pkg():
+    return "python-rich" if distro_pkg_manager() == "pacman" else "python3-rich"
 
 def privilege_setup_hint():
     """Одноразовая подсказка, как настроить sudo для текущего пользователя."""
-    group = "sudo" if has_tool("apt-get") else "wheel"
+    group = sudo_group_name()
+    pkg_cmd = distro_pkg_cmd("sudo") or "установите пакет sudo вручную"
     console.print("[yellow]Подсказка (настройка один раз): разрешите текущему пользователю sudo:[/yellow]")
-    console.print(f"[dim]  su -[/dim]")
-    console.print(f"[dim]  apt-get install sudo   # если пакет sudo ещё не установлен[/dim]")
+    console.print("[dim]  su -[/dim]")
+    console.print(f"[dim]  {pkg_cmd}   # если пакет sudo ещё не установлен[/dim]")
     console.print(f"[dim]  usermod -aG {group} <ваш_логин>[/dim]")
-    console.print(f"[dim]  затем перезапустите сессию (выйдите и войдите заново)[/dim]")
+    console.print("[dim]  затем перезапустите сессию (выйдите и войдите заново)[/dim]")
 
 def manual_privileged_cmd(cmd):
-    """Готовая команда для ручного запуска с повышением прав."""
     m = privilege_method()
     if m == "pkexec":
         return f"pkexec sh -c {shlex.quote(cmd)}"
@@ -108,11 +166,9 @@ def manual_privileged_cmd(cmd):
 def run_root(cmd, timeout=None):
     """Выполняет команду с правами root.
 
-    Универсальный порядок: если скрипт уже под root — напрямую; затем sudo
-    (сначала быстрая попытка без пароля через 'sudo -n', при необходимости —
-    с запросом пароля текущего пользователя); затем pkexec (графический
-    диалог, актуально для KDE Plasma 6); su — крайний резерв, когда ни
-    sudo, ни pkexec не установлены. Возвращает код возврата (0 — успех).
+    Порядок: root -> sudo ('sudo -n' без пароля, затем с паролем) ->
+    pkexec (графический диалог, KDE Plasma 6) -> su (крайний резерв).
+    Возвращает код возврата (0 — успех).
     """
     method = privilege_method()
     if method == "root":
@@ -148,8 +204,13 @@ def run_root(cmd, timeout=None):
         return 1
 
 def restart_pipewire_stack():
-    run_cmd("systemctl --user reset-failed pipewire.service pipewire-pulse.service wireplumber.service 2>/dev/null")
-    run_cmd("systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service")
+    if has_tool("systemctl"):
+        run_cmd("systemctl --user reset-failed pipewire.service pipewire-pulse.service wireplumber.service 2>/dev/null")
+        run_cmd("systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service")
+    else:
+        # Минимальный fallback для систем без systemd (runit/openrc).
+        run_cmd("pkill -x wireplumber 2>/dev/null; pkill -x pipewire 2>/dev/null; pkill -x pipewire-pulse 2>/dev/null; sleep 1; "
+                "(pipewire >/dev/null 2>&1 &) ; (pipewire-pulse >/dev/null 2>&1 &) ; (wireplumber >/dev/null 2>&1 &)")
 
 def read_single_key(prompt_text="", allowed=None):
     if prompt_text:
@@ -200,6 +261,18 @@ def wait_action(prompt_text=None, allow_repeat=False):
         return "json"
     return "menu"
 
+def pactl_default_source():
+    return run_cmd("pactl get-default-source 2>/dev/null")
+
+def pactl_block_volume(blocks, obj_kind, obj_name):
+    """Громкость из разбора `pactl list sources/sinks` для старых версий."""
+    for b in blocks.split(obj_kind + " #")[1:]:
+        if f"Name: {obj_name}" in b:
+            vm = re.search(r"Volume:.*?(\d+)%", b)
+            if vm:
+                return vm.group(1)
+    return None
+
 def get_mic_volume_pct():
     if has_tool("wpctl"):
         out = run_cmd("wpctl get-volume @DEFAULT_AUDIO_SOURCE@")
@@ -207,10 +280,16 @@ def get_mic_volume_pct():
         if m:
             return int(round(float(m.group(1)) * 100))
     if has_tool("pactl"):
-        out = run_cmd("pactl get-source-volume @DEFAULT_SOURCE@")
+        out = run_cmd("pactl get-source-volume @DEFAULT_SOURCE@ 2>/dev/null")
         m = re.search(r"(\d+)%", out)
         if m:
             return int(m.group(1))
+        # PulseAudio < 15: get-source-volume отсутствует — парсим список.
+        src = pactl_default_source()
+        if src:
+            val = pactl_block_volume(run_cmd("pactl list sources"), "Source", src)
+            if val:
+                return int(val)
     return None
 
 def set_mic_volume_pct(pct):
@@ -218,7 +297,11 @@ def set_mic_volume_pct(pct):
     if has_tool("wpctl"):
         run_cmd(f"wpctl set-volume @DEFAULT_AUDIO_SOURCE@ {pct / 100.0:.2f}")
     elif has_tool("pactl"):
-        run_cmd(f"pactl set-source-volume @DEFAULT_SOURCE@ {pct}%")
+        run_cmd(f"pactl set-source-volume @DEFAULT_SOURCE@ {pct}% 2>/dev/null")
+        # Fallback для PulseAudio < 15.
+        src = pactl_default_source()
+        if src:
+            run_cmd(f"pactl set-source-volume {shlex.quote(src)} {pct}%")
     return pct
 
 def get_boost_controls():
@@ -243,9 +326,8 @@ def get_boost_controls():
             result.append((cid, m_name.group(1), m_vals.group(1).strip().strip(",")))
     return result
 
-
 def wait_wp_ready(timeout=6.0):
-    """Ждёт, пока WirePlumber после рестарта прогрузит карты и допишет восстановление значений."""
+    """Ждёт, пока WirePlumber после рестарта прогрузит карты."""
     if not has_tool("wpctl"):
         time.sleep(2.0)
         return
@@ -258,7 +340,6 @@ def wait_wp_ready(timeout=6.0):
         time.sleep(0.4)
     time.sleep(1.0)
 
-
 def wireplumber_major_minor():
     out = run_cmd("wpctl --version 2>/dev/null; wireplumber --version 2>/dev/null")
     m = re.search(r"(\d+)\.(\d+)", out)
@@ -266,14 +347,12 @@ def wireplumber_major_minor():
         return (int(m.group(1)), int(m.group(2)))
     return None
 
-
 def boost_is_raised(vals):
     v_list = [int(x) for x in vals.split(",") if x.strip().lstrip("-").isdigit()]
     return any(v != 0 for v in v_list)
 
-
 def reset_all_alsa_boosts(preserve_mic_vol=True):
-    """Сбрасывает все ALSA-регуляторы Boost в 0 (по реальным значениям, не по счётчику каналов)."""
+    """Сбрасывает все ALSA-регуляторы Boost в 0 (по реальным значениям)."""
     saved_vol = get_mic_volume_pct() if preserve_mic_vol else None
     reset_count = 0
     for cid, name, vals in get_boost_controls():
@@ -286,19 +365,36 @@ def reset_all_alsa_boosts(preserve_mic_vol=True):
     if preserve_mic_vol and saved_vol is not None:
         set_mic_volume_pct(saved_vol)
     return reset_count
+
 def detect_internal_mic():
     if has_tool("wpctl"):
         out = run_cmd("wpctl inspect @DEFAULT_AUDIO_SOURCE@")
-        if re.search(r"(internal|dmic|Built-in|Встроенное|pci)", out, re.I):
-            return True
+        # Старые версии wpctl могут вернуть пустоту — это НЕ признак
+        # внешнего микрофона, переходим к pactl.
+        if out.strip():
+            if re.search(r"(internal|dmic|Built-in|Встроенное|pci)", out, re.I):
+                return True
+            return False
     if has_tool("pactl"):
-        default_src = run_cmd("pactl get-default-source")
+        default_src = pactl_default_source()
         if re.search(r"(internal|dmic|pci|analog-stereo)", default_src, re.I):
             return True
     return False
 
 def find_ladspa_plugins():
-    search_dirs = ["/usr/lib64/ladspa", "/usr/lib/ladspa", "/usr/local/lib64/ladspa", "/usr/local/lib/ladspa"]
+    """Ищет LADSPA-плагины, включая multiarch-каталоги Debian/Ubuntu.
+
+    На Debian/Ubuntu плагины живут в /usr/lib/<triple>/ladspa — без этих
+    путей установленный RNNoise «не находился».
+    """
+    search_dirs = [
+        "/usr/lib64/ladspa", "/usr/lib/ladspa",
+        "/usr/local/lib64/ladspa", "/usr/local/lib/ladspa",
+    ]
+    for extra in sorted(glob.glob("/usr/lib/*-linux-*/ladspa")) + \
+                 sorted(glob.glob("/usr/local/lib/*-linux-*/ladspa")):
+        if os.path.isdir(extra):
+            search_dirs.append(extra)
     found = {"deepfilter": None, "rnnoise": None}
     for d in search_dirs:
         if not os.path.isdir(d):
@@ -346,18 +442,24 @@ def toggle_denoise(interactive=True):
     plugins = find_ladspa_plugins()
     if not plugins["deepfilter"] and not plugins["rnnoise"] and interactive:
         console.print("[yellow]Нейросетевые LADSPA-плагины (DeepFilterNet / RNNoise) не найдены в системе.[/yellow]")
-        if has_tool("apt-get"):
+        # Реальное имя пакета с LADSPA-плагином RNNoise — noise-suppression-for-voice.
+        pkg = "noise-suppression-for-voice"
+        cmd = distro_pkg_cmd(pkg)
+        if cmd:
             ch = read_single_key(
-                rf"Установить [cyan]ladspa-deepfilternet-plugins[/cyan] через '{privilege_label()}'? [bold cyan]\[y / n][/bold cyan]: ",
+                rf"Установить [cyan]{pkg}[/cyan] через '{privilege_label()}'? [bold cyan]\[y / n][/bold cyan]: ",
                 allowed={"y", "н", "n", "т", "\r", "\n"}
             )
             if ch in ("y", "н"):
-                if run_root("apt-get update && apt-get install -y ladspa-deepfilternet-plugins") == 0:
-                    plugins = find_ladspa_plugins()
-                else:
-                    console.print("[yellow]Установка не удалась — плагин можно поставить вручную (см. DENOISE_GUIDE.md).[/yellow]")
-                    console.print(f"[dim]{manual_privileged_cmd('apt-get update && apt-get install -y ladspa-deepfilternet-plugins')}[/dim]")
+                run_root(cmd)
+                plugins = find_ladspa_plugins()
+                if not plugins["rnnoise"]:
+                    console.print(f"[yellow]Плагин RNNoise не найден даже после установки ({pkg}). "
+                                  f"Проверьте имя пакета в вашем дистрибутиве и выполните вручную:[/yellow]")
+                    console.print(f"[dim]{manual_privileged_cmd(cmd)}[/dim]")
                     privilege_setup_hint()
+        else:
+            console.print("[yellow]Пакетный менеджер не найден — установите noise-suppression-for-voice вручную.[/yellow]")
 
     os.makedirs(os.path.dirname(VOICE_FILTER_CONF), exist_ok=True)
 
@@ -691,6 +793,24 @@ def mic_level_worker():
     except Exception:
         mic_peak_pct = -1
 
+def rate_line_supports_44k(rate_line):
+    """Проверяет поддержку 44100 Гц по строке RATE из dump-hw-params.
+
+    Корректно разбирает одиночное значение (48000), список
+    ([44100, 48000]), непрерывный диапазон (8000-96000) и CLOSED.
+    Старый разбор ловил только первое число и на диапазонах ложно
+    сообщал «НЕ умеет 44100».
+    """
+    line = rate_line.strip()
+    if not line or "CLOSED" in line.upper():
+        return True
+    m_range = re.match(r"^\[?\s*(\d+)\s*-\s*(\d+)", line)
+    if m_range:
+        lo, hi = int(m_range.group(1)), int(m_range.group(2))
+        return lo <= 44100 <= hi
+    nums = [int(x) for x in re.findall(r"\d+", line)]
+    return 44100 in nums
+
 def check_hardware(cached_hw=None):
     if cached_hw:
         return cached_hw
@@ -716,27 +836,137 @@ def check_hardware(cached_hw=None):
     cards = re.findall(r"card (\d+):.*device (\d+):", arecord_out)
     for card, dev in cards:
         hw_info = run_cmd(f"arecord -D hw:{card},{dev} --dump-hw-params -d 1 /dev/null 2>&1")
-        rate_match = re.search(r"RATE:\s*\[?([\d\s]+)\]?", hw_info)
-        if rate_match:
-            rates = rate_match.group(1).strip().split()
-            info.append(f"hw:{card},{dev} частоты: {', '.join(rates)} Гц")
-            if "44100" not in rates:
+        rate_line = ""
+        for line in hw_info.splitlines():
+            if line.strip().startswith("RATE:"):
+                rate_line = line.split(":", 1)[1].strip()
+                break
+        if rate_line:
+            info.append(f"hw:{card},{dev} частоты: {rate_line}")
+            if not rate_line_supports_44k(rate_line):
                 issues.append(f"hw:{card},{dev} НЕ умеет 44100 Гц (нужен фикс 48000 Гц)")
+        else:
+            info.append(f"hw:{card},{dev}: список частот недоступен")
 
     status = "OK" if not issues else "WARN"
     return status, info, issues
+
+def known_module_params(module):
+    """Словарь реально существующих параметров модуля ядра: {name: type}.
+
+    Источник истины — modinfo. Если modinfo недоступен, возвращается пустой
+    словарь: проверки «неизвестного параметра» отключаются, чтобы не ругаться
+    на незнакомые системы.
+    """
+    out = run_cmd(f"modinfo -F parm {module} 2>/dev/null")
+    params = {}
+    for line in out.splitlines():
+        m = re.match(r"^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:", line)
+        if m:
+            desc = line.split(":", 1)[1].lower()
+            ptype = "bool" if re.search(r"\(bool\)|\by\b|\bn\b", desc) else "int"
+            params[m.group(1)] = ptype
+    return params
+
+_MODINFO_CACHE = {}
+
+def module_params_cached(module):
+    if module not in _MODINFO_CACHE:
+        _MODINFO_CACHE[module] = known_module_params(module)
+    return _MODINFO_CACHE[module]
+
+AUDIO_MODULES = ("snd_hda_intel", "snd_usb_audio")
+
+def scan_modprobe_broken():
+    """Ищет конфиги /etc/modprobe.d, мешающие загрузке звуковых модулей.
+
+    kmod отказывается загружать модуль целиком, если в options указан
+    неизвестный или несовместимый параметр (например, power_save_controller=N
+    из старых рецептов — в свежих ядрах его нет). Результат: карта не
+    поднимается, звука нет. Возвращает список (путь, описание).
+    """
+    broken = []
+    paths = sorted(glob.glob("/etc/modprobe.d/*.conf"))
+    for extra in ("/etc/modprobe.conf", "/etc/modprobe.d/modprobe.conf"):
+        if os.path.isfile(extra) and extra not in paths:
+            paths.append(extra)
+    for path in paths:
+        try:
+            with open(path, "r", errors="ignore") as f:
+                content = f.read()
+        except Exception:
+            continue
+        for line in content.splitlines():
+            m = re.match(r"^\s*options\s+([a-zA-Z0-9_-]+)\s+(.+)", line)
+            if not m:
+                continue
+            mod = m.group(1).replace("-", "_")
+            if mod not in AUDIO_MODULES:
+                continue
+            params = module_params_cached(mod)
+            if not params:
+                # modinfo недоступен — не проверяем, чтобы не давать ложных срабатываний
+                continue
+            for tok in re.findall(r"([a-zA-Z_][a-zA-Z0-9_]*)=\S*", m.group(2)):
+                pname = tok.replace("-", "_")
+                if pname not in params:
+                    broken.append((path, f"неизвестный параметр '{pname}' для {mod} — модуль не загрузится"))
+    return broken
+
+def build_powersave_root_cmd():
+    """Собирает команду отключения энергосбережения.
+
+    В modprobe.d пишутся ТОЛЬКО параметры, подтверждённые modinfo данного
+    ядра. power_save_controller=N больше не пишется никогда: в свежих ядрах
+    такого параметра нет, а при выключенном power_save он и так неактивен.
+    """
+    runtime_paths = [p for p in ("/sys/module/snd_hda_intel/parameters/power_save",
+                                 "/sys/module/snd_usb_audio/parameters/power_save")
+                     if os.path.exists(p)]
+    runtime_parts = " ".join(f"echo 0 > {p};" for p in runtime_paths) or "true;"
+
+    persist_lines = []
+    if "power_save" in module_params_cached("snd_hda_intel"):
+        persist_lines.append("options snd_hda_intel power_save=0")
+    if "power_save" in module_params_cached("snd_usb_audio"):
+        persist_lines.append("options snd_usb_audio power_save=0")
+
+    conf_path = "/etc/modprobe.d/audio_powersave.conf"
+    root_cmd = runtime_parts
+    if persist_lines:
+        content = "\n".join(persist_lines) + "\n"
+        root_cmd += f"printf {shlex.quote(content)} > {conf_path}"
+    if has_tool("alsactl"):
+        root_cmd += " && alsactl store"
+    return root_cmd, runtime_paths, bool(persist_lines), conf_path
+
+def initramfs_rebuild_hint():
+    if has_tool("update-initramfs"):
+        return "update-initramfs -u"
+    if has_tool("dracut"):
+        return "dracut -f"
+    if has_tool("mkinitcpio"):
+        return "mkinitcpio -P"
+    return None
 
 def check_alsa():
     issues = []
     info = []
 
-    ps_path = "/sys/module/snd_hda_intel/parameters/power_save"
-    if os.path.exists(ps_path):
-        with open(ps_path, "r") as f:
-            val = f.read().strip()
-        info.append(f"HDA Power Save: {val}")
-        if val != "0":
-            issues.append(f"Включено энергосбережение чипа (power_save={val} с — чип засыпает и щёлкает)")
+    for mod, label in (("snd_hda_intel", "HDA"), ("snd_usb_audio", "USB")):
+        ps_path = f"/sys/module/{mod}/parameters/power_save"
+        if os.path.exists(ps_path):
+            try:
+                with open(ps_path, "r") as f:
+                    val = f.read().strip()
+            except Exception:
+                val = "?"
+            info.append(f"{label} Power Save: {val}")
+            if val not in ("0", "?"):
+                issues.append(f"Включено энергосбережение {label}-чипа ({mod}: power_save={val} — чип засыпает и щёлкает)")
+
+    for path, why in scan_modprobe_broken():
+        issues.append(f"Сломанный конфиг {path}: {why} (удалите или перепишите файл)")
 
     for cid, name, vals in get_boost_controls():
         v_list = [int(x) for x in vals.split(",") if x.strip().lstrip("-").isdigit()]
@@ -785,6 +1015,9 @@ def check_pipewire():
         issues.append(f"Малый буфер ({cur_quant}) -> возможны xruns")
 
     pw_top = run_cmd("timeout 0.5 pw-top -b 2>/dev/null | head -n 15")
+    if not pw_top:
+        # Старые версии pw-top не поддерживают ключ -b — пробуем без него.
+        pw_top = run_cmd("timeout 0.5 pw-top 2>/dev/null | head -n 15")
     xruns = re.findall(r"\s+(\d+)\s+[A-Z]+\s+alsa_", pw_top)
     total_xruns = sum(int(x) for x in xruns)
     info.append(f"Счетчик XRUNS (разрывы): {total_xruns}")
@@ -991,6 +1224,8 @@ def apply_fixes():
     wp_dir = os.path.expanduser("~/.config/wireplumber/wireplumber.conf.d")
     os.makedirs(wp_dir, exist_ok=True)
     wp_conf = os.path.join(wp_dir, "99-alsa-fix.conf")
+    # audio.allowed-rates задаётся массивом — строка "48000" правилами
+    # может игнорироваться.
     with open(wp_conf, "w") as f:
         f.write("""monitor.alsa.properties = {
     alsa.use-ucm = false
@@ -1004,7 +1239,7 @@ monitor.alsa.rules = [
     actions = {
       update-props = {
         audio.rate                      = 48000
-        audio.allowed-rates             = "48000"
+        audio.allowed-rates             = [ 48000 ]
         api.alsa.period-size            = 1024
         api.alsa.headroom               = 1024
         api.alsa.soft-mixer             = true
@@ -1019,7 +1254,7 @@ monitor.alsa.rules = [
     actions = {
       update-props = {
         audio.rate                      = 48000
-        audio.allowed-rates             = "48000"
+        audio.allowed-rates             = [ 48000 ]
         api.alsa.period-size            = 1024
         api.alsa.headroom               = 1024
         session.suspend-timeout-seconds = 0
@@ -1070,6 +1305,26 @@ monitor.alsa.rules = [
         else:
             console.print("[green]✔[/green] Повторный сброс Boost прошёл успешно")
 
+    # --- Сломанные конфиги /etc/modprobe.d: частая причина «звук пропал
+    # после применения фикса» (неизвестный параметр блокирует загрузку модуля) ---
+    broken_cfgs = scan_modprobe_broken()
+    if broken_cfgs:
+        console.print("\n[bold red]⚠ В /etc/modprobe.d найдены нерабочие конфиги — из-за них звуковой модуль может не загрузиться:[/bold red]")
+        for path, why in broken_cfgs:
+            console.print(f"  • [cyan]{path}[/cyan]: {why}")
+        rm_cmd = "rm -f " + " ".join(shlex.quote(path) for path, _ in broken_cfgs)
+        ch = read_single_key(
+            rf"Удалить сломанные конфиги через '{privilege_label()}'? [bold cyan]\[y / n][/bold cyan]: ",
+            allowed={"y", "н", "n", "т", "\r", "\n"}
+        )
+        if ch in ("y", "н"):
+            run_root(rm_cmd)
+            console.print("[green]✔[/green] Сломанные конфиги удалены. Модуль загрузится при следующем рестарте звука/перезагрузке.")
+        else:
+            console.print("[yellow]Пропущено. Команда для ручного удаления:[/yellow]")
+            console.print(f"[dim]{manual_privileged_cmd(rm_cmd)}[/dim]")
+
+    # --- Энергосбережение: runtime + закрепление в modprobe.d ---
     ps_paths = [p for p in ("/sys/module/snd_hda_intel/parameters/power_save",
                             "/sys/module/snd_usb_audio/parameters/power_save")
                 if os.path.exists(p)]
@@ -1084,15 +1339,10 @@ monitor.alsa.rules = [
     if enabled_ps:
         console.print("\n[bold yellow]⚠ Звуковой чип засыпает (power_save ≠ 0) — источник щелчков. Нужны права root: отключим прямо сейчас (runtime) и закрепим навсегда (modprobe.d).[/bold yellow]")
         ch = read_single_key(
-            rf"Применить системный фикс через '{privilege_label()}' прямо сейчас? [bold cyan]\\[y / n][/bold cyan]: ",
+            rf"Применить системный фикс через '{privilege_label()}' прямо сейчас? [bold cyan]\[y / n][/bold cyan]: ",
             allowed={"y", "н", "n", "т", "\r", "\n"}
         )
-        root_cmd = (
-            'for f in /sys/module/snd_hda_intel/parameters/power_save '
-            '/sys/module/snd_usb_audio/parameters/power_save; do '
-            '[ -f "$f" ] && echo 0 > "$f"; done; '
-            'echo "options snd_hda_intel power_save=0 power_save_controller=N" > /etc/modprobe.d/audio_powersave.conf && alsactl store'
-        )
+        root_cmd, runtime_paths, persist_ok, conf_path = build_powersave_root_cmd()
         if ch in ("y", "н"):
             if run_root(root_cmd) == 0:
                 still_on = []
@@ -1107,7 +1357,13 @@ monitor.alsa.rules = [
                     console.print("[yellow]⚠ Runtime-запись не применилась. Выполните вручную:[/yellow]")
                     console.print(f"[dim]{manual_privileged_cmd(root_cmd)}[/dim]")
                 else:
-                    console.print("[green]✔[/green] Энергосбережение отключено СРАЗУ (без перезагрузки) и закреплено в /etc/modprobe.d/audio_powersave.conf (сохранится после перезагрузки).")
+                    if persist_ok:
+                        console.print(f"[green]✔[/green] Энергосбережение отключено СРАЗУ (без перезагрузки) и закреплено в [cyan]{conf_path}[/cyan] (сохранится после перезагрузки).")
+                    else:
+                        console.print(f"[green]✔[/green] Энергосбережение отключено на лету (runtime). Постоянный конфиг НЕ записан: modinfo не подтвердил параметры ядра — проверьте вручную.")
+                rebuild = initramfs_rebuild_hint()
+                if rebuild:
+                    console.print(f"[dim]Подсказка: если модуль загружается из initramfs — пересоберите его: {rebuild}[/dim]")
             else:
                 console.print("[yellow]Не удалось применить. Выполните вручную:[/yellow]")
                 console.print(f"[dim]{manual_privileged_cmd(root_cmd)}[/dim]")
@@ -1211,6 +1467,7 @@ def run_acoustic_test(from_menu=False):
         else:
             rec_cmd = get_rec_cmd(rec_path, raw_stream=False)
         play_cmd = get_play_cmd(play_path)
+
         if not rec_cmd or not play_cmd:
             console.print("[bold red]Ошибка: не найдены утилиты воспроизведения/записи.[/bold red]")
             return "quit"
