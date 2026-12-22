@@ -25,7 +25,7 @@
 Скачивает скрипт в `~/.local/bin/soundcheck` и делает его исполняемым:
 
 ```bash
-mkdir -p ~/.local/bin && curl -fsSL https://githubusercontent.com -o ~/.local/bin/soundcheck && chmod +x ~/.local/bin/soundcheck
+mkdir -p ~/.local/bin && curl -fsSL https://raw.githubusercontent.com/artetk/soundcheck/refs/heads/main/soundcheck.py -o ~/.local/bin/soundcheck && chmod +x ~/.local/bin/soundcheck
 ```
 
 Запуск после установки:
