@@ -73,8 +73,6 @@ chmod +x soundcheck.py soundcheck_gui.py
 ./soundcheck_gui.py   # запуск GUI
 ```
 
-Используйте код с осторожностью.
-
 ---
 
 **Установка через curl**
@@ -92,8 +90,6 @@ curl -fsSL https://raw.githubusercontent.com/artetk/soundcheck/refs/heads/main/s
 chmod +x ~/.local/bin/soundcheck.py ~/.local/bin/soundcheck-gui && \
 ln -sf ~/.local/bin/soundcheck.py ~/.local/bin/soundcheck
 ```
-
-Используйте код с осторожностью.
 
 Запуск после установки:
 
