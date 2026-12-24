@@ -1,4 +1,3 @@
-markdown
 # Soundcheck (`soundcheck.py` + `soundcheck_gui.py`)
 
 Консольная утилита (TUI), CLI-инструмент и графическая оболочка (Tkinter GUI) для комплексной диагностики, калибровки и настройки звукового тракта в Linux (**PipeWire / WirePlumber / ALSA / KDE Plasma**). Написана на Python без использования `shell=True`.
