@@ -96,6 +96,26 @@ stop_audio_thread = False
 last_sweep_report = None
 
 # === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
+DENOISE_STATE = os.path.join(BASE_DIR, "denoise_state.json")
+
+def save_denoise_prev_vol(vol):
+    if vol is None:
+        return
+    os.makedirs(BASE_DIR, exist_ok=True)
+    with open(DENOISE_STATE, "w", encoding="utf-8") as f:
+        json.dump({"prev_mic_vol": int(vol), "ts": datetime.now().isoformat()}, f)
+
+def pop_denoise_prev_vol():
+    if not os.path.isfile(DENOISE_STATE):
+        return None
+    try:
+        with open(DENOISE_STATE, "r", encoding="utf-8") as f:
+            vol = json.load(f).get("prev_mic_vol")
+        os.remove(DENOISE_STATE)
+        return int(vol) if vol is not None else None
+    except Exception:
+        return None
+
 def recommended_mic_pct():
     """Возвращает уровень из последнего sweep-теста или безопасные 25%."""
     if last_sweep_report:
@@ -1671,8 +1691,11 @@ def sweep_test():
 
 # === ШУМОДАВ ===
 def find_ladspa_plugins():
-    search_dirs = ["/usr/lib64/ladspa", "/usr/lib/ladspa",
-                   "/usr/local/lib64/ladspa", "/usr/local/lib/ladspa"]
+    search_dirs = [
+    os.path.expanduser("~/.local/lib/ladspa"),
+    "/usr/lib64/ladspa", "/usr/lib/ladspa",
+    "/usr/local/lib64/ladspa", "/usr/local/lib/ladspa"
+	]
     for extra in sorted(glob.glob("/usr/lib/*-linux-*/ladspa")) + \
                  sorted(glob.glob("/usr/local/lib/*-linux-*/ladspa")):
         if os.path.isdir(extra):
@@ -1727,50 +1750,126 @@ def get_denoise_status_label():
     except Exception:
         return "[green]Вкл[/green]"
 
+
+def find_ladspa_plugins():
+    search_dirs = [
+        os.path.expanduser("~/.local/lib/ladspa"),
+        "/usr/lib64/ladspa", "/usr/lib/ladspa",
+        "/usr/local/lib64/ladspa", "/usr/local/lib/ladspa"
+    ]
+    for extra in sorted(glob.glob("/usr/lib/*-linux-*/ladspa")) + \
+                 sorted(glob.glob("/usr/local/lib/*-linux-*/ladspa")):
+        if os.path.isdir(extra):
+            search_dirs.append(extra)
+    found = {"deepfilter": None, "rnnoise": None}
+    for d in search_dirs:
+        if not os.path.isdir(d):
+            continue
+        df = os.path.join(d, "libdeep_filter_ladspa.so")
+        rn = os.path.join(d, "librnnoise_ladspa.so")
+        if os.path.isfile(df) and not found["deepfilter"]:
+            found["deepfilter"] = df
+        if os.path.isfile(rn) and not found["rnnoise"]:
+            found["rnnoise"] = rn
+    return found
+
+
+def download_rnnoise_user_ladspa():
+    """Скачивает готовый librnnoise_ladspa.so в ~/.local/lib/ladspa без прав root."""
+    if not has_tool("curl") and not has_tool("wget"):
+        return False
+    target_dir = os.path.expanduser("~/.local/lib/ladspa")
+    os.makedirs(target_dir, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix="soundcheck_rnnoise_")
+    url = "https://github.com/werman/noise-suppression-for-voice/releases/download/v1.22/linux-rnnoise.zip"
+    zip_path = os.path.join(tmp, "rnnoise.zip")
+    try:
+        dl_cmd = (
+            f"curl -fsSL {shlex.quote(url)} -o {shlex.quote(zip_path)}"
+            if has_tool("curl")
+            else f"wget -q {shlex.quote(url)} -O {shlex.quote(zip_path)}"
+        )
+        if subprocess.run(dl_cmd, shell=True, timeout=25).returncode != 0:
+            return False
+        import zipfile
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for member in zf.namelist():
+                if member.endswith("librnnoise_ladspa.so"):
+                    out_so = os.path.join(target_dir, "librnnoise_ladspa.so")
+                    with zf.open(member) as src, open(out_so, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    os.chmod(out_so, 0o644)
+                    return True
+        return False
+    except Exception:
+        return False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def toggle_denoise():
     console.clear()
     if is_denoise_enabled():
         make_backup([VOICE_FILTER_CONF], "отключение шумодава")
         os.remove(VOICE_FILTER_CONF)
         restart_pipewire_stack()
-        time.sleep(0.5)
+        wait_wp_ready()
+
+        prev_vol = pop_denoise_prev_vol()
+        if prev_vol is not None:
+            set_mic_volume_pct(prev_vol)
+            vol_msg = f"Громкость физического микрофона восстановлена: [cyan]{prev_vol}%[/cyan]."
+        else:
+            vol_msg = "Уровень микрофона оставлен без изменений."
+
         console.print(Panel(
             "[bold yellow]Шумоподавление (Clean Mic) отключено.[/bold yellow]\n"
-            "Конфиг [cyan]99-voice-filter.conf[/cyan] удалён, активен стандартный микрофон.",
+            "Конфиг [cyan]99-voice-filter.conf[/cyan] удалён, активен стандартный микрофон.\n"
+            f"{vol_msg}",
             border_style="yellow"))
         return
 
+    # Запоминаем текущий уровень физического микрофона до активации Clean Mic
+    orig_mic_vol = get_mic_volume_pct()
+
     plugins = find_ladspa_plugins()
     cpu_cat = get_cpu_category()
+
     if not plugins["deepfilter"] and not plugins["rnnoise"]:
         console.print("[yellow]Нейросетевые LADSPA-плагины (DeepFilterNet / RNNoise) "
                       "не найдены в системе.[/yellow]")
         pkgs = denoise_pkg_candidates()
-        # Для слабых CPU (ULV) ставим лёгкий RNNoise в первую очередь
         if cpu_cat == "ULV" and len(pkgs) > 1:
             pkgs = list(reversed(pkgs))
         pkg_str = " ".join(pkgs)
         cmd = distro_pkg_cmd(pkg_str)
+
         if cmd:
-            ch = read_single_key(f"Установить [cyan]{pkg_str}[/cyan] через "
-                                 f"{privilege_label()}? [y/n]: ",
-                                 allowed={"y", "н", "n", "т", "\r", "\n"})
+            ch = read_single_key(
+                f"Установить [cyan]{pkg_str}[/cyan] через {privilege_label()}? \\[y/n]: ",
+                allowed={"y", "н", "n", "т", "\r", "\n"}
+            )
             if ch in ("y", "н"):
                 run_root(cmd)
                 plugins = find_ladspa_plugins()
-                if not plugins["deepfilter"] and not plugins["rnnoise"]:
-                    console.print("[yellow]Плагин не найден даже после установки. "
-                                  "Выполните вручную:[/yellow]")
-                    console.print(f"[dim]{manual_privileged_cmd(cmd)}[/dim]")
-        else:
-            console.print(f"[yellow]Пакетный менеджер не найден — установите "
-                          f"{pkg_str} вручную.[/yellow]")
+
+        if not plugins["deepfilter"] and not plugins["rnnoise"]:
+            ch_dl = read_single_key(
+                "Пакет не найден в репозитории. Загрузить готовый RNNoise в ~/.local/lib/ladspa? \\[y/n]: ",
+                allowed={"y", "н", "n", "т", "\r", "\n"}
+            )
+            if ch_dl in ("y", "н"):
+                console.print("[cyan]Загрузка готового плагина RNNoise…[/cyan]")
+                if download_rnnoise_user_ladspa():
+                    plugins = find_ladspa_plugins()
+                    console.print("[green]Плагин RNNoise успешно загружен в ~/.local/lib/ladspa.[/green]")
+                else:
+                    console.print("[yellow]Не удалось загрузить плагин автоматически — будет использован встроенный EQ.[/yellow]")
 
     os.makedirs(os.path.dirname(VOICE_FILTER_CONF), exist_ok=True)
     pw_ver = get_pipewire_version()
     use_short_plugin_name = pw_ver >= (1, 6, 3)
 
-    # Выбор движка по классу CPU: на ULV приоритет у RNNoise, на остальных — DeepFilterNet
     if cpu_cat == "ULV":
         selected = "rnnoise" if plugins["rnnoise"] else ("deepfilter" if plugins["deepfilter"] else "eq")
     else:
@@ -1778,7 +1877,9 @@ def toggle_denoise():
 
     if selected == "deepfilter":
         engine_name = "DeepFilterNet"
-        plugin_ref = "libdeep_filter_ladspa" if use_short_plugin_name else plugins["deepfilter"]
+        p_path = plugins["deepfilter"]a
+        is_user_local = p_path.startswith(os.path.expanduser("~/.local"))
+        plugin_ref = "libdeep_filter_ladspa" if (use_short_plugin_name and not is_user_local) else p_path
         plugin_node = ('{ type = ladspa name = DeepFilterNet plugin = '
                        f'{plugin_ref} label = deep_filter_mono '
                        'control = { "Attenuation Limit (dB)" = 80.0 '
@@ -1786,7 +1887,9 @@ def toggle_denoise():
         in_port, out_port, hp_freq = "Audio In", "Audio Out", "120.0"
     elif selected == "rnnoise":
         engine_name = "RNNoise"
-        plugin_ref = "librnnoise_ladspa" if use_short_plugin_name else plugins["rnnoise"]
+        p_path = plugins["rnnoise"]
+        is_user_local = p_path.startswith(os.path.expanduser("~/.local"))
+        plugin_ref = "librnnoise_ladspa" if (use_short_plugin_name and not is_user_local) else p_path
         plugin_node = ('{ type = ladspa name = RNNoise plugin = '
                        f'{plugin_ref} label = noise_suppressor_mono '
                        'control = { "VAD Threshold (%)" = 85.0 } }')
@@ -1845,14 +1948,26 @@ def toggle_denoise():
     with open(VOICE_FILTER_CONF, "w", encoding="utf-8") as f:
         f.write(conf)
     register_created(bk, VOICE_FILTER_CONF)
+
+    # Сохраняем исходный уровень перед перезапуском стека
+    save_denoise_prev_vol(orig_mic_vol)
+
     restart_pipewire_stack()
     wait_wp_ready()
-    set_mic_volume_pct(45)
+
+    # Явно переключаем источник по умолчанию на Clean_Mic_Source и ставим 100%
+    if has_tool("pactl"):
+        run_cmd("pactl set-default-source Clean_Mic_Source 2>/dev/null")
+    set_mic_volume_pct(100)
+
+    saved_str = f"{orig_mic_vol}%" if orig_mic_vol is not None else "не определён"
     console.print(Panel(
         f"[bold green]Шумоподавление активировано ({engine_name}, CPU: {cpu_cat}).[/bold green]\n"
-        f"Создан виртуальный микрофон: [cyan]Clean Mic ({engine_name})[/cyan]\n"
-        f"Уровень физического входа установлен на [cyan]45%[/cyan].",
+        f"Активный микрофон: [cyan]Clean Mic ({engine_name})[/cyan] установлен на [bold cyan]100%[/bold cyan]\n"
+        f"Исходный уровень физического входа ([yellow]{saved_str}[/yellow]) сохранён и вернётся при отключении.",
         border_style="green"))
+
+
 # === ОТЧЁТ ===
 def build_report():
     hw = check_hardware()
