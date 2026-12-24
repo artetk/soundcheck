@@ -370,26 +370,9 @@ def dump_hw_params(argv):
             return line.split(":", 1)[1].strip()
     return ""
 
-def _proc_hw_rate(key, card, dev):
-    direction = "p" if key == "playback" else "c"
-    p = f"/proc/asound/card{card}/pcm{dev}{direction}/sub0/hw_params"
-    try:
-        with open(p, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                if line.startswith("rate:"):
-                    m = re.search(r"(\d+)", line)
-                    if m:
-                        return m.group(1)
-    except Exception:
-        pass
-    return ""
-
 def device_rates(tool, card, dev):
     rate_line = dump_hw_params(
         [tool, "-D", f"hw:{card},{dev}", "--dump-hw-params", "-d", "1", "/dev/null"])
-    if not rate_line:
-        key = "playback" if tool == "aplay" else "capture"
-        rate_line = _proc_hw_rate(key, card, dev)
     return parse_rate_line(rate_line)
 
 _RATES_CACHE = {"ts": 0.0, "val": None}
@@ -454,7 +437,7 @@ def rate_is_native(rate):
     devices, only_active = _target_devices(data)
     if not devices:
         return True, "аппаратные частоты не определены"
-    bad = [d["hw"] for d in devices if not d[f"r{'44' if rate == 44100 else '48'}"]]
+    bad = sorted({d["hw"] for d in devices if not d[f"r{'44' if rate == 44100 else '48'}"]})
     scope = "активных устройств" if only_active else "всех устройств"
     if not bad:
         return True, f"{rate} Гц — аппаратная частота {scope} (без ресемплинга)"
