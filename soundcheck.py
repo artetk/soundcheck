@@ -132,13 +132,47 @@ def handle_sigint(signum, frame):
 
 signal.signal(signal.SIGINT, handle_sigint)
 
-def run_cmd(cmd, timeout=3):
+DEBUG_LOG = os.path.join(os.path.expanduser("~/.cache"), "soundcheck_debug.log")
+
+def _log_debug(msg):
+    """Аппенд в debug-файл с ограничением размера до 256 КБ."""
     try:
-        res = subprocess.run(cmd, shell=True, text=True,
-                             capture_output=True, timeout=timeout)
-        return res.stdout.strip()
+        os.makedirs(os.path.dirname(DEBUG_LOG), exist_ok=True)
+        if os.path.isfile(DEBUG_LOG) and os.path.getsize(DEBUG_LOG) > 262144:
+            with open(DEBUG_LOG, "w", encoding="utf-8") as f:
+                f.write("--- log rotated ---\n")
+        with open(DEBUG_LOG, "a", encoding="utf-8") as f:
+            f.write(msg + "\n")
     except Exception:
-        return ""
+        pass
+
+
+def run_cmd_full(cmd, timeout=3, env=None):
+    """Безопасный запуск команды через argv (строго без shell=True)."""
+    argv = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
+    cmd_str = shlex.join(argv)
+    run_env = None
+    if env:
+        run_env = os.environ.copy()
+        run_env.update(env)
+    try:
+        res = subprocess.run(argv, shell=False, text=True,
+                             capture_output=True, timeout=timeout, env=run_env)
+        rc, out, err = res.returncode, res.stdout.strip(), res.stderr.strip()
+        if rc != 0 or err:
+            _log_debug(f"[rc={rc}] {cmd_str}" + (f"\n  stderr: {err}" if err else ""))
+        return rc, out, err
+    except subprocess.TimeoutExpired:
+        _log_debug(f"[timeout>{timeout}s] {cmd_str}")
+        return 124, "", "timeout"
+    except Exception as e:
+        _log_debug(f"[error] {cmd_str}: {e}")
+        return 127, "", str(e)
+
+
+def run_cmd(cmd, timeout=3, env=None):
+    """Обёртка совместимости: возвращает только stdout."""
+    return run_cmd_full(cmd, timeout=timeout, env=env)[1]
 
 def has_tool(name):
     return shutil.which(name) is not None
@@ -162,19 +196,20 @@ def privilege_label():
 
 def sudo_group_name():
     for grp in ("sudo", "wheel"):
-        if run_cmd(f"getent group {grp}"):
+        if run_cmd(["getent", "group", grp]):
             return grp
     return "wheel"
 
-def distro_pkg_cmd(pkg):
+def distro_pkg_cmd(pkgs):
+    pkg_list = pkgs if isinstance(pkgs, list) else shlex.split(pkgs)
     if has_tool("apt-get"):
-        return f"apt-get install -y {pkg}"
+        return ["apt-get", "install", "-y", *pkg_list]
     if has_tool("dnf"):
-        return f"dnf install -y {pkg}"
+        return ["dnf", "install", "-y", *pkg_list]
     if has_tool("zypper"):
-        return f"zypper install -y {pkg}"
+        return ["zypper", "install", "-y", *pkg_list]
     if has_tool("pacman"):
-        return f"pacman -S --noconfirm {pkg}"
+        return ["pacman", "-S", "--noconfirm", *pkg_list]
     return None
 
 def distro_pkg_manager():
@@ -183,19 +218,11 @@ def distro_pkg_manager():
             "zypper" if has_tool("zypper") else
             "pacman" if has_tool("pacman") else None)
 
-def manual_privileged_cmd(cmd):
-    m = privilege_method()
-    if m == "pkexec":
-        return f"pkexec sh -c {shlex.quote(cmd)}"
-    if m == "su":
-        return f"su -c {shlex.quote(cmd)}"
-    return f"sudo sh -c {shlex.quote(cmd)}"
-
-def run_root(cmd, timeout=None):
+def _elevate_argv(cmd_argv):
     method = privilege_method()
     if method == "root":
-        argv, use_shell = [cmd], True
-    elif method == "sudo":
+        return list(cmd_argv)
+    if method == "sudo":
         if _PRIV["sudo_nopass"] is None:
             try:
                 probe = subprocess.run(["sudo", "-n", "true"], text=True,
@@ -203,34 +230,55 @@ def run_root(cmd, timeout=None):
                 _PRIV["sudo_nopass"] = (probe.returncode == 0)
             except Exception:
                 _PRIV["sudo_nopass"] = False
-        if _PRIV["sudo_nopass"]:
-            argv, use_shell = ["sudo", "-n", "sh", "-c", cmd], False
-        else:
-            argv, use_shell = ["sudo", "sh", "-c", cmd], False
-    elif method == "pkexec":
-        argv, use_shell = ["pkexec", "sh", "-c", cmd], False
-    elif method == "su":
-        argv, use_shell = ["su", "-c", shlex.quote(cmd)], False
-    else:
+        return (["sudo", "-n", *cmd_argv] if _PRIV["sudo_nopass"]
+                else ["sudo", *cmd_argv])
+    if method == "pkexec":
+        return ["pkexec", *cmd_argv]
+    if method == "su":
+        return ["su", "-c", shlex.join(cmd_argv)]
+    return None
+
+def run_root(cmd, timeout=None):
+    cmd_argv = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
+    argv = _elevate_argv(cmd_argv)
+    if not argv:
         console.print("[bold red]Не найден ни sudo, ни pkexec, ни su — команда не выполнена.[/bold red]")
         return 1
     try:
-        res = subprocess.run(argv, shell=use_shell, text=True, timeout=timeout)
+        res = subprocess.run(argv, shell=False, text=True, timeout=timeout)
+        return res.returncode if res.returncode is not None else 1
+    except Exception:
+        return 1
+
+def write_root_file(path, content, append=False):
+    tee_argv = ["tee", "-a", path] if append else ["tee", path]
+    argv = _elevate_argv(tee_argv)
+    if not argv:
+        console.print("[bold red]Нет прав root для записи файла.[/bold red]")
+        return 1
+    try:
+        res = subprocess.run(argv, input=content, text=True,
+                             stdout=subprocess.DEVNULL, timeout=15)
         return res.returncode if res.returncode is not None else 1
     except Exception:
         return 1
 
 def restart_pipewire_stack():
     if has_tool("systemctl"):
-        run_cmd("systemctl --user reset-failed pipewire.service "
-                "pipewire-pulse.service wireplumber.service 2>/dev/null")
-        run_cmd("systemctl --user restart pipewire.service "
-                "pipewire-pulse.service wireplumber.service")
+        run_cmd_full(["systemctl", "--user", "reset-failed",
+                      "pipewire.service", "pipewire-pulse.service", "wireplumber.service"])
+        rc, _, err = run_cmd_full(["systemctl", "--user", "restart",
+                                   "pipewire.service", "pipewire-pulse.service", "wireplumber.service"], timeout=8)
+        if rc != 0:
+            console.print(f"[bold red]Ошибка перезапуска PipeWire (код {rc}): {err or 'см. ' + DEBUG_LOG}[/bold red]")
     else:
-        run_cmd("pkill -x wireplumber 2>/dev/null; pkill -x pipewire 2>/dev/null; "
-                "pkill -x pipewire-pulse 2>/dev/null; sleep 1; "
-                "(pipewire >/dev/null 2>&1 &) ; (pipewire-pulse >/dev/null 2>&1 &) ; "
-                "(wireplumber >/dev/null 2>&1 &)")
+        for proc in ("wireplumber", "pipewire", "pipewire-pulse"):
+            run_cmd_full(["pkill", "-x", proc])
+        time.sleep(1.0)
+        for daemon in ("pipewire", "pipewire-pulse", "wireplumber"):
+            if has_tool(daemon):
+                subprocess.Popen([daemon], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
 
 def wait_wp_ready(timeout=6.0):
     if not has_tool("wpctl"):
@@ -301,35 +349,35 @@ def parse_rate_line(line):
     nums = [int(x) for x in re.findall(r"\d+", line)]
     return 44100 in nums, 48000 in nums, nums
 
-def dump_hw_params(cmd):
+def dump_hw_params(argv):
     """Запускает aplay/arecord --dump-hw-params и возвращает строку RATE."""
-    out = run_cmd(cmd, timeout=4)
-    for line in out.splitlines():
+    _, out, err = run_cmd_full(argv, timeout=4)
+    for line in (out + "\n" + err).splitlines():
         if line.strip().startswith("RATE:"):
             return line.split(":", 1)[1].strip()
     return ""
 
 def device_rates(tool, card, dev):
     rate_line = dump_hw_params(
-        f"{tool} -D hw:{card},{dev} --dump-hw-params -d 1 /dev/null 2>&1")
+        [tool, "-D", f"hw:{card},{dev}", "--dump-hw-params", "-d", "1", "/dev/null"])
     return parse_rate_line(rate_line)
 
-def scan_native_rates():
-    """Аппаратные частоты всех устройств захвата и воспроизведения.
+_RATES_CACHE = {"ts": 0.0, "val": None}
 
-    Возвращает (info_list, data) где data = {"playback": [...], "capture": [...]}
-    со словарями {"hw":..., "r44":..., "r48":..., "values":...}.
-    """
+def scan_native_rates():
+    """Аппаратные частоты всех устройств захвата и воспроизведения."""
+    if _RATES_CACHE["val"] is not None and (time.time() - _RATES_CACHE["ts"]) < 5.0:
+        return _RATES_CACHE["val"]
     info, data = [], {"playback": [], "capture": []}
     for tool, key in (("aplay", "playback"), ("arecord", "capture")):
         if not has_tool(tool):
             continue
-        listing = run_cmd(f"{tool} -l")
+        listing = run_cmd([tool, "-l"])
         pairs = re.findall(r"card (\d+):.*?device (\d+):", listing)
         for card, dev in pairs:
             r44, r48, values = device_rates(tool, card, dev)
             if values is None and r44 and r48:
-                continue  # CLOSED или пусто — ограничений нет
+                continue
             if not values and not (r44 or r48):
                 continue
             data[key].append({"hw": f"hw:{card},{dev}", "r44": r44,
@@ -337,8 +385,10 @@ def scan_native_rates():
             if values:
                 info.append(f"{tool} hw:{card},{dev}: {values}")
             else:
-                rng = dump_hw_params(f"{tool} -D hw:{card},{dev} --dump-hw-params -d 1 /dev/null 2>&1")
+                rng = dump_hw_params([tool, "-D", f"hw:{card},{dev}", "--dump-hw-params", "-d", "1", "/dev/null"])
                 info.append(f"{tool} hw:{card},{dev}: {rng or 'диапазон'}")
+    _RATES_CACHE["ts"] = time.time()
+    _RATES_CACHE["val"] = (info, data)
     return info, data
 
 def rate_is_native(rate):
@@ -401,7 +451,7 @@ def check_alsa():
         info.append(f"ALSA-контроллеров: {len(amixer_out.splitlines())}")
     else:
         issues.append("ALSA-контроллеров не найдено")
-    modules = run_cmd("lsmod | grep -E 'snd_hda_intel|snd_usb_audio|snd_sof'").splitlines()
+    modules = [l for l in run_cmd(["lsmod"]).splitlines() if re.search(r"\b(snd_hda_intel|snd_usb_audio|snd_sof)\b", l)]
     if not modules:
         issues.append("Модули звука не загружены")
     else:
@@ -489,12 +539,21 @@ def config_source_label():
     return "системный"
 
 def get_cpu_category():
-    cores = 0
+    cores = os.cpu_count() or 0
+    if not cores and has_tool("nproc"):
+        try:
+            cores = int(run_cmd(["nproc"]) or 0)
+        except ValueError:
+            cores = 0
+    model = ""
     try:
-        cores = int(run_cmd("nproc 2>/dev/null || echo 0") or 0)
-    except ValueError:
-        cores = 0
-    model = run_cmd("grep -m1 'model name' /proc/cpuinfo").lower()
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.lower().startswith("model name"):
+                    model = line.lower()
+                    break
+    except Exception:
+        pass
     if cores and cores < 4:
         return "ULV"
     if re.search(r"(atom|celeron|pentium|c50|n100)", model):
@@ -527,9 +586,8 @@ def profile_available(min_cores):
 
 def profile_apply_file(quantum, rate=None):
     """Пишет квант (и опционально частоту) в пользовательский конфиг."""
-    d = os.path.expanduser("~/.config/pipewire/pipewire.conf.d")
-    os.makedirs(d, exist_ok=True)
-    path = os.path.join(d, "51-soundcheck-profile.conf")
+    os.makedirs(os.path.dirname(PW_CLOCK_CONF), exist_ok=True)
+    path = PW_CLOCK_CONF
     if rate:
         body = (f"context.properties = {{\n"
                 f"    default.clock.rate = {rate}\n"
@@ -585,11 +643,19 @@ def select_profile():
 
 def apply_profile(name, quantum):
     rate, rate_desc = best_native_rate()
-    files = [os.path.expanduser(
-        "~/.config/pipewire/pipewire.conf.d/51-soundcheck-profile.conf")]
+    files = [f for f in [PW_CLOCK_CONF] + LEGACY_CLOCK_CONFS if os.path.isfile(f)]
     bk = make_backup(files, f"профиль {name} (quantum {quantum})")
+
+    for old_path in LEGACY_CLOCK_CONFS:
+        if os.path.isfile(old_path):
+            try:
+                os.remove(old_path)
+            except OSError:
+                pass
+
     path = profile_apply_file(quantum, rate)
-    register_created(bk, path)
+    if not any(f == PW_CLOCK_CONF for f in files):
+        register_created(bk, path)
     save_current_profile(name)
     restart_pipewire_stack()
     wait_wp_ready()
@@ -1015,11 +1081,11 @@ def platform_kind():
     return "hda"
 
 def modinfo_parms(module):
-    out = run_cmd(f"modinfo {module} 2>/dev/null", timeout=4)
-    return out
+    bin_path = shutil.which("modinfo") or ("/sbin/modinfo" if os.path.isfile("/sbin/modinfo") else "/usr/sbin/modinfo")
+    return run_cmd([bin_path, module], timeout=4)
 
 def parm_exists(module, parm):
-    return f"parm:{parm}" in modinfo_parms(module) or f"parm: {parm}" in modinfo_parms(module)
+    return re.search(rf"^parm:\s*{re.escape(parm)}:", modinfo_parms(module), re.M) is not None
 
 def power_save_fix(clear_screen=True):
     """Отключение энергосбережения с проверкой совместимости.
@@ -1046,7 +1112,9 @@ def power_save_fix(clear_screen=True):
                              allowed={"y", "н", "n", "т", "\r", "\n"})
         if ch not in ("y", "н"):
             return
-        run_cmd("echo N | sudo tee /sys/module/snd_hda_intel/parameters/power_save 2>/dev/null")
+        write_root_file("/sys/module/snd_hda_intel/parameters/power_save", "0\n", append=False)
+        if os.path.exists("/sys/module/snd_hda_intel/parameters/power_save_controller"):
+            write_root_file("/sys/module/snd_hda_intel/parameters/power_save_controller", "N\n", append=False)
         console.print("[green]Отключено на текущую сессию (перезагрузка вернёт настройку).[/green]")
         return
     files = ["/etc/modprobe.d/99-soundcheck-powersave.conf"]
@@ -1060,21 +1128,24 @@ def power_save_fix(clear_screen=True):
         console.print("[yellow]Параметры power_save не подтверждены modinfo — "
                       "фикс энергосбережения не применяется (безопасность).[/yellow]")
         return
-    cmd = "; ".join(f"echo {shlex.quote(l)} >> /etc/modprobe.d/99-soundcheck-powersave.conf"
-                    for l in ["# soundcheck: отключение энергосбережения HDA"] + lines)
+    payload = "\n".join(["# soundcheck: отключение энергосбережения HDA"] + lines) + "\n"
     ch = read_single_key(f"Записать в /etc/modprobe.d ({privilege_label()})? \\[y/n]: ",
                          allowed={"y", "н", "n", "т", "\r", "\n"})
     if ch in ("y", "н"):
-        run_root(cmd)
-        console.print("[green]Фикс энергосбережения записан (сработает после перезагрузки).[/green]")
+        if write_root_file("/etc/modprobe.d/99-soundcheck-powersave.conf", payload, append=True) == 0:
+            console.print("[green]Фикс энергосбережения записан (сработает после перезагрузки).[/green]")
 
 
 def get_boost_controls():
     result = []
-    cards_out = run_cmd("cat /proc/asound/cards")
+    try:
+        with open("/proc/asound/cards", "r", encoding="utf-8", errors="ignore") as f:
+            cards_out = f.read()
+    except Exception:
+        cards_out = ""
     card_ids = re.findall(r"^\s*(\d+)\s+\[", cards_out, re.M)
     for cid in card_ids:
-        amixer_out = run_cmd(f"amixer -c {cid} contents")
+        amixer_out = run_cmd(["amixer", "-c", str(cid), "contents"])
         for block in re.split(r"\n(?=numid=)", amixer_out):
             m_name = re.search(r"name='([^']*Boost[^']*)'", block)
             if not m_name:
@@ -1090,7 +1161,7 @@ def boost_is_raised(vals):
     return any(v != 0 for v in v_list)
 
 def pactl_default_source():
-    return run_cmd("pactl get-default-source 2>/dev/null")
+    return run_cmd(["pactl", "get-default-source"])
 
 def pactl_block_volume(blocks, obj_kind, obj_name):
     for b in blocks.split(obj_kind + " #")[1:]:
@@ -1102,36 +1173,43 @@ def pactl_block_volume(blocks, obj_kind, obj_name):
 
 def get_mic_volume_pct():
     if has_tool("wpctl"):
-        out = run_cmd("wpctl get-volume @DEFAULT_AUDIO_SOURCE@")
+        out = run_cmd(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"])
         m = re.search(r"Volume:\s*([\d.]+)", out)
         if m:
             return int(round(float(m.group(1)) * 100))
     if has_tool("pactl"):
-        out = run_cmd("pactl get-source-volume @DEFAULT_SOURCE@ 2>/dev/null")
+        out = run_cmd(["pactl", "get-source-volume", "@DEFAULT_SOURCE@"])
         m = re.search(r"(\d+)%", out)
         if m:
             return int(m.group(1))
         src = pactl_default_source()
         if src:
-            val = pactl_block_volume(run_cmd("pactl list sources"), "Source", src)
+            val = pactl_block_volume(run_cmd(["pactl", "list", "sources"]), "Source", src)
             if val:
                 return int(val)
     return None
 
 def set_mic_volume_pct(pct):
     pct = max(5, min(100, int(pct)))
+    ok = False
     # 1. PipeWire / WirePlumber (системный ползунок KDE)
     if has_tool("wpctl"):
-        run_cmd(f"LC_ALL=C wpctl set-volume @DEFAULT_AUDIO_SOURCE@ {pct / 100.0:.2f}")
+        rc, _, _ = run_cmd_full(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", f"{pct / 100.0:.2f}"], env={"LC_ALL": "C"})
+        ok = ok or (rc == 0)
     # 2. PulseAudio-совместимый слой (на случай, если default source не обновился)
     if has_tool("pactl"):
-        run_cmd(f"LC_ALL=C pactl set-source-volume @DEFAULT_SOURCE@ {pct}% 2>/dev/null")
+        rc, _, _ = run_cmd_full(["pactl", "set-source-volume", "@DEFAULT_SOURCE@", f"{pct}%"], env={"LC_ALL": "C"})
+        ok = ok or (rc == 0)
         src = pactl_default_source()
         if src:
-            run_cmd(f"LC_ALL=C pactl set-source-volume {shlex.quote(src)} {pct}%")
+            rc2, _, _ = run_cmd_full(["pactl", "set-source-volume", src, f"{pct}%"], env={"LC_ALL": "C"})
+            ok = ok or (rc2 == 0)
     # 3. Аппаратный регулятор Capture в ALSA (если доступен)
     if has_tool("amixer"):
-        run_cmd(f"amixer sset Capture {pct}% unmute 2>/dev/null")
+        rc, _, _ = run_cmd_full(["amixer", "sset", "Capture", f"{pct}%", "unmute"])
+        ok = ok or (rc == 0)
+    if not ok:
+        console.print(f"[yellow]Не удалось изменить громкость микрофона (подробности в {DEBUG_LOG}).[/yellow]")
     return pct
 
 
@@ -1143,20 +1221,23 @@ def reset_all_alsa_boosts(preserve_mic_vol=True):
             continue
         n_ch = len([x for x in vals.split(",") if x.strip().lstrip("-").isdigit()]) or 1
         zero_str = ",".join(["0"] * n_ch)
-        run_cmd(f"amixer -c {cid} cset name='{name}' {zero_str}")
-        reset_count += 1
+        rc, _, err = run_cmd_full(["amixer", "-c", str(cid), "cset", f"name={name}", zero_str])
+        if rc == 0:
+            reset_count += 1
+        else:
+            console.print(f"[yellow]Не удалось сбросить {name} (card {cid}): {err or 'см. лог'}[/yellow]")
     if preserve_mic_vol and saved_vol is not None:
         set_mic_volume_pct(saved_vol)
     return reset_count
 
 def get_speaker_volume_pct():
     if has_tool("wpctl"):
-        out = run_cmd("wpctl get-volume @DEFAULT_AUDIO_SINK@")
+        out = run_cmd(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
         m = re.search(r"Volume:\s*([\d.]+)", out)
         if m:
             return int(round(float(m.group(1)) * 100))
     if has_tool("pactl"):
-        out = run_cmd("pactl get-sink-volume @DEFAULT_SINK@ 2>/dev/null")
+        out = run_cmd(["pactl", "get-sink-volume", "@DEFAULT_SINK@"])
         m = re.search(r"(\d+)%", out)
         if m:
             return int(m.group(1))
@@ -1164,10 +1245,13 @@ def get_speaker_volume_pct():
 
 def set_speaker_volume_pct(pct):
     pct = max(0, min(100, int(pct)))
+    rc = 1
     if has_tool("wpctl"):
-        run_cmd(f"wpctl set-volume @DEFAULT_AUDIO_SINK@ {pct / 100.0:.2f}")
+        rc, _, _ = run_cmd_full(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{pct / 100.0:.2f}"], env={"LC_ALL": "C"})
     elif has_tool("pactl"):
-        run_cmd(f"pactl set-sink-volume @DEFAULT_SINK@ {pct}% 2>/dev/null")
+        rc, _, _ = run_cmd_full(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{pct}%"], env={"LC_ALL": "C"})
+    if rc != 0:
+        console.print(f"[yellow]Не удалось изменить громкость динамиков (подробности в {DEBUG_LOG}).[/yellow]")
     return pct
 
 def quick_fix():
@@ -1466,12 +1550,6 @@ def find_clip_threshold_bisect(max_iters=3):
     return target_vol, clip_detected, log
 
 
-    # Итоговый уровень с небольшим запасом (-2%)
-    target_vol = max(5, best_safe - 2) if clip_detected else best_safe
-    set_mic_volume_pct(target_vol)
-    return target_vol, clip_detected, log
-
-
 def suggest_eq_from_bands(bands_dict):
     """Рассчитывает рекомендуемую коррекцию эквалайзера (в дБ) по результатам свипа.
     Опорная полоса — середина 250-1000 Гц (индекс 2 в BANDS)."""
@@ -1690,31 +1768,10 @@ def sweep_test():
 
 
 # === ШУМОДАВ ===
-def find_ladspa_plugins():
-    search_dirs = [
-    os.path.expanduser("~/.local/lib/ladspa"),
-    "/usr/lib64/ladspa", "/usr/lib/ladspa",
-    "/usr/local/lib64/ladspa", "/usr/local/lib/ladspa"
-	]
-    for extra in sorted(glob.glob("/usr/lib/*-linux-*/ladspa")) + \
-                 sorted(glob.glob("/usr/local/lib/*-linux-*/ladspa")):
-        if os.path.isdir(extra):
-            search_dirs.append(extra)
-    found = {"deepfilter": None, "rnnoise": None}
-    for d in search_dirs:
-        if not os.path.isdir(d):
-            continue
-        df = os.path.join(d, "libdeep_filter_ladspa.so")
-        rn = os.path.join(d, "librnnoise_ladspa.so")
-        if os.path.isfile(df) and not found["deepfilter"]:
-            found["deepfilter"] = df
-        if os.path.isfile(rn) and not found["rnnoise"]:
-            found["rnnoise"] = rn
-    return found
 
 def get_pipewire_version():
     """Возвращает кортеж версии PipeWire (major, minor, patch) или (0, 0, 0)."""
-    out = run_cmd("pipewire --version 2>/dev/null")
+    out = run_cmd(["pipewire", "--version"])
     m = re.search(r"libpipewire\s+(\d+)\.(\d+)\.(\d+)", out)
     if not m:
         m = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
@@ -1722,9 +1779,16 @@ def get_pipewire_version():
         return tuple(int(x) for x in m.groups())
     return (0, 0, 0)
 
+def _read_os_release():
+    try:
+        with open("/etc/os-release", "r", encoding="utf-8", errors="ignore") as f:
+            return f.read()
+    except Exception:
+        return ""
+
 def denoise_pkg_candidates():
     """Возвращает рекомендуемые имена пакетов шумодава по дистрибутиву."""
-    os_rel = run_cmd("cat /etc/os-release 2>/dev/null").lower()
+    os_rel = _read_os_release().lower()
     if "alt" in os_rel:
         return ["ladspa-deepfilternet-plugins", "ladspa-noise-suppression-for-voice"]
     if has_tool("pacman"):
@@ -1784,12 +1848,12 @@ def download_rnnoise_user_ladspa():
     url = "https://github.com/werman/noise-suppression-for-voice/releases/download/v1.22/linux-rnnoise.zip"
     zip_path = os.path.join(tmp, "rnnoise.zip")
     try:
-        dl_cmd = (
-            f"curl -fsSL {shlex.quote(url)} -o {shlex.quote(zip_path)}"
+        dl_argv = (
+            ["curl", "-fsSL", url, "-o", zip_path]
             if has_tool("curl")
-            else f"wget -q {shlex.quote(url)} -O {shlex.quote(zip_path)}"
+            else ["wget", "-q", url, "-O", zip_path]
         )
-        if subprocess.run(dl_cmd, shell=True, timeout=25).returncode != 0:
+        if subprocess.run(dl_argv, shell=False, timeout=25).returncode != 0:
             return False
         import zipfile
         with zipfile.ZipFile(zip_path, "r") as zf:
@@ -1842,7 +1906,7 @@ def toggle_denoise():
         if cpu_cat == "ULV" and len(pkgs) > 1:
             pkgs = list(reversed(pkgs))
         pkg_str = " ".join(pkgs)
-        cmd = distro_pkg_cmd(pkg_str)
+        cmd = distro_pkg_cmd(pkgs)
 
         if cmd:
             ch = read_single_key(
@@ -1957,7 +2021,7 @@ def toggle_denoise():
 
     # Явно переключаем источник по умолчанию на Clean_Mic_Source и ставим 100%
     if has_tool("pactl"):
-        run_cmd("pactl set-default-source Clean_Mic_Source 2>/dev/null")
+        run_cmd(["pactl", "set-default-source", "Clean_Mic_Source"])
     set_mic_volume_pct(100)
 
     saved_str = f"{orig_mic_vol}%" if orig_mic_vol is not None else "не определён"
@@ -1979,8 +2043,8 @@ def build_report():
     report = {
         "timestamp": datetime.now().isoformat(),
         "system": {
-            "os": run_cmd("grep '^PRETTY_NAME=' /etc/os-release | cut -d= -f2 | tr -d '\"'"),
-            "kernel": run_cmd("uname -r"),
+            "os": next((l.split("=", 1)[1].strip('"') for l in _read_os_release().splitlines() if l.startswith("PRETTY_NAME=")), ""),
+            "kernel": run_cmd(["uname", "-r"]),
             "cpu_class": get_cpu_category(),
             "denoise_enabled": is_denoise_enabled(),
         },
