@@ -1459,9 +1459,9 @@ def find_clip_threshold_bisect(max_iters=3):
     if not log or log[-1][2] is None:
         return None, False, log
 
-    # Снижаем найденный порог на -8 дБ (10^(-8/20) ≈ 0.40), но не ниже 10%
+    # Снижаем найденный порог на -3 дБ (10^(-3/20) ≈ 0.71), но не ниже 10%
     raw_threshold = high if clip_detected else best_safe
-    target_vol = max(10, int(round(raw_threshold * 0.40)))
+    target_vol = max(10, int(round(raw_threshold * 0.71)))
     set_mic_volume_pct(target_vol)
     return target_vol, clip_detected, log
 
@@ -1557,7 +1557,7 @@ def sweep_test():
 
         final_mic = mic_vol
         console.print(
-            f"[bold green]Калибровка завершена. С учётом запаса -8 дБ установлен рабочий уровень: {mic_vol}%[/bold green]"
+            f"[bold green]Калибровка завершена. С учётом запаса -3 дБ установлен рабочий уровень: {mic_vol}%[/bold green]"
         )
 
         tmp = tempfile.mkdtemp(prefix="soundcheck_sweep_")
@@ -1675,7 +1675,7 @@ def sweep_test():
             actual_str = f"{actual_after}%" if actual_after is not None else f"{final_mic}%"
             console.print(Panel(
                 f"Исходный уровень микрофона: [yellow]{orig_mic_str}[/yellow]\n"
-                f"Полученный оптимальный уровень (-8 дБ): [bold green]{actual_str}[/bold green] (применён в системе)\n"
+                f"Полученный оптимальный уровень (-3 дБ): [bold green]{actual_str}[/bold green] (применён в системе)\n"
                 f"Громкость динамиков восстановлена: [dim]{orig_spk_str}[/dim]",
                 title="Итоги настройки микрофона",
                 border_style="green"
