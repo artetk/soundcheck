@@ -38,22 +38,22 @@
 **Установка пакетов в популярных дистрибутивах**
 
 - **Debian / Ubuntu / ALT Linux / LordOS:**\
-  bash\
+  bash
   ```
   sudo apt-get install python3-rich python3-tk alsa-utils\
   ```
 - **Fedora:**\
-  bash\
+  bash
   ```
   sudo dnf install python3-rich python3-tkinter alsa-utils\
   ```
 - **openSUSE:**\
-  bash\
+  bash
   ```
   sudo zypper install python3-rich python3-tk alsa-utils\
   ```
 - **Arch Linux:**\
-  bash\
+  bash
   ```
   sudo pacman -S python-rich tk alsa-utils\
   ```
