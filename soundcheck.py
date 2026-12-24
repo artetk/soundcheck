@@ -15,6 +15,7 @@
 #   * VU-метр, sweep-тест с поиском порога клиппинга методом деления отрезка
 #     (4 итерации бисекции, 3 замера на шаг с учётом медианного разброса),
 #     предзапись тишины и проверка дребезга корпуса
+#   * шумоподавление (DeepFilterNet / RNNoise) с учётом CPU, версии PipeWire и MONO
 #   * отчёт JSON + человекочитаемый текст в домашней папке
 
 import os
@@ -54,6 +55,13 @@ except ImportError:
     print("  openSUSE:           sudo zypper install python3-rich")
     print("  Arch:               sudo pacman -S python-rich")
     sys.exit(1)
+
+PW_CLOCK_CONF = os.path.expanduser(
+    "~/.config/pipewire/pipewire.conf.d/50-soundcheck-clock.conf")
+LEGACY_CLOCK_CONFS = [
+    os.path.expanduser("~/.config/pipewire/pipewire.conf.d/51-soundcheck-profile.conf"),
+    os.path.expanduser("~/.config/pipewire/pipewire.conf.d/99-soundcheck-fix.conf"),
+]
 
 SAMPLE_RATE = 48000
 SWEEP_DURATION = 5.0
@@ -153,6 +161,7 @@ def manual_privileged_cmd(cmd):
     if m == "su":
         return f"su -c {shlex.quote(cmd)}"
     return f"sudo sh -c {shlex.quote(cmd)}"
+
 def run_root(cmd, timeout=None):
     method = privilege_method()
     if method == "root":
@@ -316,7 +325,6 @@ def rate_is_native(rate):
     if not bad:
         return True, f"{rate} Гц — аппаратная частота всех устройств (без ресемплинга)"
     return False, f"{rate} Гц НЕ аппаратная для: {', '.join(bad)} (ресемплинг процессором)"
-
 def best_native_rate():
     """Выбирает частоту: 48000 если поддерживается всеми устройствами,
     иначе 44100, иначе 48000 по умолчанию."""
@@ -465,6 +473,7 @@ def get_cpu_category():
     if cores and cores >= 8:
         return "HEDT"
     return "DT"
+
 # === ПРОФИЛИ ===
 PROFILES = [
     ("econom",   2048, "Экономный: буфер 2048, минимальная нагрузка CPU", 0),
@@ -479,7 +488,6 @@ def load_current_profile():
             return json.load(f).get("name")
     except Exception:
         return None
-
 def save_current_profile(name):
     os.makedirs(BASE_DIR, exist_ok=True)
     with open(PROFILE_STATE, "w", encoding="utf-8") as f:
@@ -489,12 +497,12 @@ def profile_available(min_cores):
     return get_cpu_category() != "ULV" or min_cores == 0
 
 def profile_apply_file(quantum, rate=None):
-    """Пишет квант (и опционально частоту) в пользовательский конфиг."""
-    d = os.path.expanduser("~/.config/pipewire/pipewire.conf.d")
+    """Пишет квант (и опционально частоту) в единый пользовательский конфиг."""
+    d = os.path.dirname(PW_CLOCK_CONF)
     os.makedirs(d, exist_ok=True)
-    path = os.path.join(d, "51-soundcheck-profile.conf")
     if rate:
-        body = (f"context.properties = {{\n"
+        body = (f"# soundcheck: настройки буфера и частоты\n"
+                f"context.properties = {{\n"
                 f"    default.clock.rate = {rate}\n"
                 f"    default.clock.quantum = {quantum}\n"
                 f"    default.clock.min-quantum = {quantum}\n"
@@ -506,9 +514,10 @@ def profile_apply_file(quantum, rate=None):
                 f"    default.clock.min-quantum = {quantum}\n"
                 f"    default.clock.max-quantum = {quantum}\n"
                 f"}}\n")
-    with open(path, "w", encoding="utf-8") as f:
+    with open(PW_CLOCK_CONF, "w", encoding="utf-8") as f:
         f.write(body)
-    return path
+    return PW_CLOCK_CONF
+
 
 def select_profile():
     """Выбор профиля КЛАВИШЕЙ 1..N (доступные) или вводом имени."""
@@ -533,7 +542,7 @@ def select_profile():
     console.print(table)
     nums = {str(i): (name, q) for i, name, q in avail}
     ch = read_single_key(
-        f"Выберите профиль клавишей {[k for k in nums]} или [m] — меню: ",
+     f"Выберите профиль клавишей {[k for k in nums]} или \\[m] — меню: ",
         allowed=set(list(nums) + ["m", "ь", "\r", "\n"]))
     if ch in nums:
         name, q = nums[ch]
@@ -755,7 +764,7 @@ def fix_collisions(col):
     console.print("\n[bold]Исправление красных коллизий:[/bold]")
     for i, c in enumerate(fixable, 1):
         console.print(f"  [{i}] {c['type']}: {c['details']}")
-    ch = read_line_choice("Исправить [номер], [a] — все, [q] — отмена: ")
+    ch = read_line_choice("Исправить \\[номер], \\[a] — все, \\[c] — очистить папку пользователя, \\[q] — отмена: ")
     if ch == "q" or not ch:
         return
     chosen = fixable if ch == "a" else (
@@ -790,6 +799,63 @@ def fix_collisions(col):
                     console.print(f"[red]Ошибка записи {p}: {e}[/red]")
     restart_pipewire_stack()
     wait_wp_ready()
+
+def clean_user_confs_flow():
+    """Полная очистка пользовательских конфигов PipeWire/WirePlumber с бэкапом."""
+    user_files = sorted(list_user_confs())
+    if not user_files:
+        console.print("[yellow]Пользовательских конфигов в ~/.config не найдено.[/yellow]")
+        return
+
+    console.print("\n[bold yellow]Будут удалены следующие файлы пользователя:[/bold yellow]")
+    for p in user_files:
+        console.print(f"  • {p}")
+
+    ch = read_single_key("Подтвердить очистку (будет создан бэкап)? [y/n]: ",
+                         allowed={"y", "н", "n", "т", "\r", "\n"})
+    if ch not in ("y", "н"):
+        console.print("[dim]Очистка отменена.[/dim]")
+        return
+
+    # 1. Сохраняем снапшот перед удалением
+    make_backup(user_files, "очистка всех пользовательских конфигов")
+
+    # 2. Удаляем файлы
+    removed = 0
+    for p in user_files:
+        try:
+            os.remove(p)
+            removed += 1
+        except Exception as e:
+            console.print(f"[red]Не удалось удалить {p}: {e}[/red]")
+
+    # 3. Удаляем опустевшие поддиректории в ~/.config/pipewire и ~/.config/wireplumber
+    for base in ("pipewire", "wireplumber"):
+        root_dir = os.path.expanduser(f"~/.config/{base}")
+        if os.path.isdir(root_dir):
+            for dirpath, _, _ in os.walk(root_dir, topdown=False):
+                try:
+                    if not os.listdir(dirpath):
+                        os.rmdir(dirpath)
+                except OSError:
+                    pass
+
+    # 4. Сбрасываем сохранённый профиль, так как его конфиг удалён
+    if os.path.isfile(PROFILE_STATE):
+        try:
+            os.remove(PROFILE_STATE)
+        except OSError:
+            pass
+
+    # 5. Перезапускаем стек
+    restart_pipewire_stack()
+    wait_wp_ready()
+    console.print(Panel(
+        f"[bold green]Удалено пользовательских конфигов: {removed}.[/bold green]\n"
+        f"Вернуть их можно в любой момент через пункт [cyan][10] Бэкапы[/cyan].",
+        border_style="green"
+    ))
+
 # === БЭКАПЫ И ОТКАТ ===
 def make_backup(files, description):
     """Снапшот затрагиваемых файлов: копия + манифест с SHA-256.
@@ -871,7 +937,7 @@ def rollback_flow():
         table.add_row(f"[{i}]", man.get("ts", "?"),
                       man.get("description", ""), str(len(man["entries"])))
     console.print(table)
-    ch = read_line_choice(f"Откатить [1-{len(snaps)}], [q] — отмена: ")
+    ch = read_line_choice(f"Откатить [1-{len(snaps)}], \\[q] — отмена: ")
     if not ch.isdigit() or not (1 <= int(ch) <= len(snaps)):
         return
     snap, man = snaps[int(ch) - 1]
@@ -923,10 +989,11 @@ def modinfo_parms(module):
 def parm_exists(module, parm):
     return f"parm:{parm}" in modinfo_parms(module) or f"parm: {parm}" in modinfo_parms(module)
 
-def power_save_fix():
+def power_save_fix(clear_screen=True):
     """Отключение энергосбережения с проверкой совместимости.
     На SOF/ACPI — только сессия и только по явному согласию."""
-    console.clear()
+    if clear_screen:
+        console.clear()
     kind = platform_kind()
     mods = ["snd_hda_intel", "snd_usb_audio"]
     supported = {}
@@ -943,7 +1010,7 @@ def power_save_fix():
             "вызвать отказ звуковой системы после перезагрузки.[/bold red]\n"
             "По умолчанию применяется ТОЛЬКО на текущую сессию (без /etc).",
             border_style="red"))
-        ch = read_single_key("Всё равно отключить (только сессия)? [y/n]: ",
+        ch = read_single_key("Всё равно отключить (только сессия)? \\[y/n]: ",
                              allowed={"y", "н", "n", "т", "\r", "\n"})
         if ch not in ("y", "н"):
             return
@@ -963,11 +1030,13 @@ def power_save_fix():
         return
     cmd = "; ".join(f"echo {shlex.quote(l)} >> /etc/modprobe.d/99-soundcheck-powersave.conf"
                     for l in ["# soundcheck: отключение энергосбережения HDA"] + lines)
-    ch = read_single_key(f"Записать в /etc/modprobe.d ({privilege_label()})? [y/n]: ",
+    ch = read_single_key(f"Записать в /etc/modprobe.d ({privilege_label()})? \\[y/n]: ",
                          allowed={"y", "н", "n", "т", "\r", "\n"})
     if ch in ("y", "н"):
         run_root(cmd)
         console.print("[green]Фикс энергосбережения записан (сработает после перезагрузки).[/green]")
+
+
 def get_boost_controls():
     result = []
     cards_out = run_cmd("cat /proc/asound/cards")
@@ -1077,41 +1146,54 @@ def quick_fix():
         ("q", "Отмена"),
     ]
     for k, d in fixes:
-        console.print(f"  [{k}] {d}")
+        console.print(f"  \\[{k}] {d}")
     if not r_native:
         console.print(f"[yellow]Внимание: {r_note}[/yellow]")
-    ch = read_line_choice("Выбор: ")
-    user_confs = sorted(list_user_confs())
-    if ch in ("1", "a"):
-        power_save_fix()
-    if ch in ("2", "a"):
+
+    ch = read_line_choice("Выбор: ").strip().lower()
+    if ch in ("q", "й", "quit", "выход") or not ch:
+        return
+
+    apply_all = ch in ("a", "ф", "all", "все", "всё")
+    if not apply_all and ch not in ("1", "2", "3", "4"):
+        console.print("[yellow]Неизвестный пункт. Введите 1–4, \\[a] (все) или \\[q] (отмена).[/yellow]")
+        return
+
+    if ch == "1" or apply_all:
+        power_save_fix(clear_screen=not apply_all)
+    if ch == "2" or apply_all:
         n = reset_all_alsa_boosts()
         console.print(f"[green]Сброшено Boost-регуляторов: {n}[/green]")
-    if ch in ("3", "a"):
+    if ch == "3" or apply_all:
         set_mic_volume_pct(55)
         console.print("[green]Микрофон: 55%[/green]")
-    if ch in ("4", "a"):
-        target = [os.path.expanduser(
-            "~/.config/pipewire/pipewire.conf.d/99-soundcheck-fix.conf")]
-        bk = make_backup([f for f in target + user_confs if os.path.isfile(f)],
-                         "быстрый фикс (буфер/частота)")
-        d = os.path.dirname(target[0])
-        os.makedirs(d, exist_ok=True)
-        body = (f"# soundcheck: стандартный буфер и аппаратная частота\n"
-                f"context.properties = {{\n"
-                f"    default.clock.rate = {rate}\n"
-                f"    default.clock.quantum = 1024\n"
-                f"}}\n")
-        with open(target[0], "w", encoding="utf-8") as f:
-            f.write(body)
-        register_created(bk, target[0])
+    if ch == "4" or apply_all:
+        files_to_backup = [
+            f for f in [PW_CLOCK_CONF] + LEGACY_CLOCK_CONFS
+            if os.path.isfile(f)
+        ]
+        bk = make_backup(files_to_backup, "быстрый фикс (буфер 1024 / частота)")
+
+        for old_path in LEGACY_CLOCK_CONFS:
+            if os.path.isfile(old_path):
+                try:
+                    os.remove(old_path)
+                except OSError:
+                    pass
+
+        created_path = profile_apply_file(1024, rate)
+
+        if not any(f == PW_CLOCK_CONF for f in files_to_backup):
+            register_created(bk, created_path)
+
+        save_current_profile("balanced")
         restart_pipewire_stack()
         wait_wp_ready()
         console.print(f"[green]Буфер 1024 и частота {rate} Гц записаны в "
-                      f"пользовательский конфиг.[/green]")
+                      f"единый конфиг ({os.path.basename(PW_CLOCK_CONF)}).[/green]")
+
     if ch == "q" or not ch:
         return
-
 # === VU-МЕТР ===
 def vu_meter():
     global mic_peak_pct, stop_audio_thread
@@ -1454,6 +1536,7 @@ def sweep_test():
         if orig_mic is not None:
             set_mic_volume_pct(orig_mic)
         console.print("[yellow]Тест прерван, уровни восстановлены.[/yellow]")
+
 # === ШУМОДАВ ===
 def find_ladspa_plugins():
     search_dirs = ["/usr/lib64/ladspa", "/usr/lib/ladspa",
@@ -1473,6 +1556,27 @@ def find_ladspa_plugins():
         if os.path.isfile(rn) and not found["rnnoise"]:
             found["rnnoise"] = rn
     return found
+
+def get_pipewire_version():
+    """Возвращает кортеж версии PipeWire (major, minor, patch) или (0, 0, 0)."""
+    out = run_cmd("pipewire --version 2>/dev/null")
+    m = re.search(r"libpipewire\s+(\d+)\.(\d+)\.(\d+)", out)
+    if not m:
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+    if m:
+        return tuple(int(x) for x in m.groups())
+    return (0, 0, 0)
+
+def denoise_pkg_candidates():
+    """Возвращает рекомендуемые имена пакетов шумодава по дистрибутиву."""
+    os_rel = run_cmd("cat /etc/os-release 2>/dev/null").lower()
+    if "alt" in os_rel:
+        return ["ladspa-deepfilternet-plugins", "ladspa-noise-suppression-for-voice"]
+    if has_tool("pacman"):
+        return ["deepfilternet", "noise-suppression-for-voice"]
+    if has_tool("dnf"):
+        return ["ladspa-realtime-noise-suppression-plugin"]
+    return ["noise-suppression-for-voice"]
 
 def is_denoise_enabled():
     return os.path.isfile(VOICE_FILTER_CONF)
@@ -1503,45 +1607,64 @@ def toggle_denoise():
             "Конфиг [cyan]99-voice-filter.conf[/cyan] удалён, активен стандартный микрофон.",
             border_style="yellow"))
         return
+
     plugins = find_ladspa_plugins()
+    cpu_cat = get_cpu_category()
     if not plugins["deepfilter"] and not plugins["rnnoise"]:
         console.print("[yellow]Нейросетевые LADSPA-плагины (DeepFilterNet / RNNoise) "
                       "не найдены в системе.[/yellow]")
-        pkg = "noise-suppression-for-voice"
-        cmd = distro_pkg_cmd(pkg)
+        pkgs = denoise_pkg_candidates()
+        # Для слабых CPU (ULV) ставим лёгкий RNNoise в первую очередь
+        if cpu_cat == "ULV" and len(pkgs) > 1:
+            pkgs = list(reversed(pkgs))
+        pkg_str = " ".join(pkgs)
+        cmd = distro_pkg_cmd(pkg_str)
         if cmd:
-            ch = read_single_key(f"Установить [cyan]{pkg}[/cyan] через "
+            ch = read_single_key(f"Установить [cyan]{pkg_str}[/cyan] через "
                                  f"{privilege_label()}? [y/n]: ",
                                  allowed={"y", "н", "n", "т", "\r", "\n"})
             if ch in ("y", "н"):
                 run_root(cmd)
                 plugins = find_ladspa_plugins()
-                if not plugins["rnnoise"]:
-                    console.print(f"[yellow]Плагин не найден даже после установки. "
-                                  f"Выполните вручную:[/yellow]")
+                if not plugins["deepfilter"] and not plugins["rnnoise"]:
+                    console.print("[yellow]Плагин не найден даже после установки. "
+                                  "Выполните вручную:[/yellow]")
                     console.print(f"[dim]{manual_privileged_cmd(cmd)}[/dim]")
         else:
-            console.print("[yellow]Пакетный менеджер не найден — установите "
-                          "noise-suppression-for-voice вручную.[/yellow]")
+            console.print(f"[yellow]Пакетный менеджер не найден — установите "
+                          f"{pkg_str} вручную.[/yellow]")
+
     os.makedirs(os.path.dirname(VOICE_FILTER_CONF), exist_ok=True)
-    if plugins["deepfilter"]:
+    pw_ver = get_pipewire_version()
+    use_short_plugin_name = pw_ver >= (1, 6, 3)
+
+    # Выбор движка по классу CPU: на ULV приоритет у RNNoise, на остальных — DeepFilterNet
+    if cpu_cat == "ULV":
+        selected = "rnnoise" if plugins["rnnoise"] else ("deepfilter" if plugins["deepfilter"] else "eq")
+    else:
+        selected = "deepfilter" if plugins["deepfilter"] else ("rnnoise" if plugins["rnnoise"] else "eq")
+
+    if selected == "deepfilter":
         engine_name = "DeepFilterNet"
-        plugin_node = ('{ type = ladspa name = deepfilter plugin = '
-                       f'{plugins["deepfilter"]} label = deep_filter_mono '
+        plugin_ref = "libdeep_filter_ladspa" if use_short_plugin_name else plugins["deepfilter"]
+        plugin_node = ('{ type = ladspa name = DeepFilterNet plugin = '
+                       f'{plugin_ref} label = deep_filter_mono '
                        'control = { "Attenuation Limit (dB)" = 80.0 '
                        '"Post Filter Beta" = 0.02 } }')
         in_port, out_port, hp_freq = "Audio In", "Audio Out", "120.0"
-    elif plugins["rnnoise"]:
+    elif selected == "rnnoise":
         engine_name = "RNNoise"
-        plugin_node = ('{ type = ladspa name = rnnoise plugin = '
-                       f'{plugins["rnnoise"]} label = noise_suppressor_mono '
-                       'control = { "VAD Threshold (%)" = 50.0 } }')
+        plugin_ref = "librnnoise_ladspa" if use_short_plugin_name else plugins["rnnoise"]
+        plugin_node = ('{ type = ladspa name = RNNoise plugin = '
+                       f'{plugin_ref} label = noise_suppressor_mono '
+                       'control = { "VAD Threshold (%)" = 85.0 } }')
         in_port, out_port, hp_freq = "Input", "Output", "120.0"
     else:
         engine_name = "Builtin EQ"
-        plugin_node = ('{ type = builtin name = lp_filter label = bq_lowpass '
+        plugin_node = ('{ type = builtin name = "Builtin EQ" label = bq_lowpass '
                        'control = { "Freq" = 7500.0 "Q" = 0.7 } }')
         in_port, out_port, hp_freq = "In", "Out", "130.0"
+
     conf = f"""context.modules = [
     {{   name = libpipewire-module-filter-chain
         args = {{
@@ -1568,6 +1691,7 @@ def toggle_denoise():
                 node.passive   = true
                 audio.rate     = 48000
                 audio.channels = 1
+                audio.position = [ MONO ]
             }}
             playback.props = {{
                 node.name          = "Clean_Mic_Source"
@@ -1578,6 +1702,7 @@ def toggle_denoise():
                 priority.session   = 2000
                 audio.rate         = 48000
                 audio.channels     = 1
+                audio.position     = [ MONO ]
             }}
         }}
     }}
@@ -1585,17 +1710,17 @@ def toggle_denoise():
 """
     bk = make_backup([VOICE_FILTER_CONF] if os.path.isfile(VOICE_FILTER_CONF) else [],
                      "включение шумодава")
-    with open(VOICE_FILTER_CONF, "w") as f:
+    with open(VOICE_FILTER_CONF, "w", encoding="utf-8") as f:
         f.write(conf)
     register_created(bk, VOICE_FILTER_CONF)
     restart_pipewire_stack()
     wait_wp_ready()
-    set_mic_volume_pct(65)
+    set_mic_volume_pct(45)
     console.print(Panel(
-        f"[bold green]Шумоподавление активировано ({engine_name}).[/bold green]\n"
-        f"Создан виртуальный микрофон: [cyan]Clean Mic ({engine_name})[/cyan]",
+        f"[bold green]Шумоподавление активировано ({engine_name}, CPU: {cpu_cat}).[/bold green]\n"
+        f"Создан виртуальный микрофон: [cyan]Clean Mic ({engine_name})[/cyan]\n"
+        f"Уровень физического входа установлен на [cyan]45%[/cyan].",
         border_style="green"))
-
 # === ОТЧЁТ ===
 def build_report():
     hw = check_hardware()
@@ -1627,6 +1752,7 @@ def build_report():
         "last_sweep": last_sweep_report,
     }
     return report
+
 def export_report():
     report = build_report()
     os.makedirs(REPORT_DIR, exist_ok=True)
@@ -1775,7 +1901,19 @@ def details_view(n):
             f"Задержка буфера: {lat:.1f} мс\n"
             f"Источник конфига: {config_source_label()}",
             title="Буфер и задержка"))
-
+        ch = read_single_key("Задать значение quantum вручную? \\[y/n]: ",
+                             allowed={"y", "н", "n", "т", "\r", "\n"})
+        if ch in ("y", "н"):
+            val_str = read_line_choice(
+                "Введите новое значение quantum (32..8192, напр. 256, 512, 1024, 2048): ")
+            if val_str.isdigit():
+                new_q = int(val_str)
+                if 32 <= new_q <= 8192:
+                    apply_profile(f"custom-{new_q}", new_q)
+                else:
+                    console.print("[red]Значение должно быть в диапазоне от 32 до 8192.[/red]")
+            elif val_str:
+                console.print("[red]Некорректное число — изменение отменено.[/red]")
 def show_collisions():
     cols = collect_collisions()
     if not cols:
@@ -1795,14 +1933,29 @@ def show_collisions():
     console.print(t)
     console.print("[dim]Красный — влияет на функционал. Жёлтый — системное наложение "
                   "без влияния на звук.[/dim]")
+
     red_fixable = any(c["level"] == "red" and c["fix"] for c in cols)
+    user_confs = list_user_confs()
+
     if red_fixable:
-        ch = read_single_key("Исправить красные коллизии? [y/n]: ",
-                             allowed={"y", "н", "n", "т", "\r", "\n"})
+        ch = read_single_key(
+            "Исправить красные \\[y], очистить все конфиги пользователя \\[c], отмена \\[n]: ",
+            allowed={"y", "н", "c", "с", "n", "т", "\r", "\n"}
+        )
         if ch in ("y", "н"):
             fix_collisions(cols)
+        elif ch in ("c", "с"):
+            clean_user_confs_flow()
+    elif user_confs:
+        ch = read_single_key(
+            "Очистить папку с пользовательскими конфигами? \\[y/n]: ",
+            allowed={"y", "н", "n", "т", "\r", "\n"}
+        )
+        if ch in ("y", "н"):
+            clean_user_confs_flow()
     else:
         console.print("[dim]Жёлтые наложения исправления не требуют.[/dim]")
+
 
 def wait_action(prompt_text=None):
     if prompt_text is None:
@@ -1851,6 +2004,7 @@ def main_loop():
             console.clear(); render_dashboard()
         if ch not in ("1", "m"):
             wait_action()
+
 # === CLI И ЗАПУСК ===
 def main():
     parser = argparse.ArgumentParser(description="Диагностика и настройка звука Linux (v3)")
