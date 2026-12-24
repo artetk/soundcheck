@@ -624,7 +624,7 @@ def parse_conf_keys(path):
         res["max_quanta"].append(int(m.group(1)))
     for m in re.finditer(r"\baudio\.rate\s*=\s*(\d+)", clean_txt):
         res["audio_rates"].append(int(m.group(1)))
-        for m in re.finditer(r"(?:(?:default\.)?clock|audio)\.allowed-rates\s*=\s*\[([^\]]*)\]", clean_txt):
+    for m in re.finditer(r"(?:(?:default\.)?clock|audio)\.allowed-rates\s*=\s*\[([^\]]*)\]", clean_txt):
         res["allowed"].extend(int(x) for x in re.findall(r"\d+", m.group(1)))
     return res
 
