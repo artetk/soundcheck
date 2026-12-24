@@ -40,6 +40,65 @@ import threading
 import subprocess
 from datetime import datetime
 
+def _detect_pkg_cmd(pkgs):
+    if shutil.which("apt-get"):
+        return ["apt-get", "install", "-y", *pkgs]
+    if shutil.which("dnf"):
+        return ["dnf", "install", "-y", *pkgs]
+    if shutil.which("zypper"):
+        return ["zypper", "install", "-y", *pkgs]
+    if shutil.which("pacman"):
+        return ["pacman", "-S", "--noconfirm", *pkgs]
+    return None
+
+def _run_as_root(argv):
+    if os.geteuid() == 0:
+        full_argv = argv
+    elif shutil.which("sudo"):
+        full_argv = ["sudo", *argv]
+    elif shutil.which("pkexec"):
+        full_argv = ["pkexec", *argv]
+    elif shutil.which("su"):
+        full_argv = ["su", "-c", shlex.join(argv)]
+    else:
+        print("Не найден ни sudo, ни pkexec, ни su. Установите вручную: " + " ".join(argv))
+        return False
+    return subprocess.run(full_argv, check=False).returncode == 0
+
+def ensure_dependencies(need_gui=False):
+    missing = []
+    try:
+        import rich  # noqa: F401
+    except ImportError:
+        missing.append("python-rich" if shutil.which("pacman") else "python3-rich")
+    if not all(shutil.which(t) for t in ("aplay", "arecord", "amixer")):
+        missing.append("alsa-utils")
+    if need_gui:
+        try:
+            import tkinter  # noqa: F401
+        except ImportError:
+            missing.append("python3-tkinter" if shutil.which("dnf") else ("tk" if shutil.which("pacman") else "python3-tk"))
+    if not missing:
+        return True
+    print(f"Отсутствуют необходимые пакеты: {', '.join(missing)}")
+    cmd = _detect_pkg_cmd(missing)
+    if not cmd or not sys.stdin.isatty():
+        print("Установите пакеты вручную: " + (" ".join(cmd) if cmd else ", ".join(missing)))
+        return False
+    try:
+        ans = input(f"Установить автоматически ({' '.join(cmd)})? [y/n]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    if ans not in ("y", "д", "н", "yes", "да"):
+        return False
+    if shutil.which("apt-get"):
+        _run_as_root(["apt-get", "update"])
+    return _run_as_root(cmd)
+
+if not ensure_dependencies(need_gui=False):
+    sys.exit(1)
+
 try:
     from rich.console import Console, Group
     from rich.panel import Panel
