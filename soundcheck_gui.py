@@ -9,8 +9,16 @@ import struct
 import shutil
 import threading
 import subprocess
-import tkinter as tk
-from tkinter import ttk, messagebox
+try:
+    import tkinter as tk
+    from tkinter import ttk, messagebox
+except ImportError:
+    print("Модуль 'tkinter' не установлен. Установите его одной из команд:")
+    print("  Debian/Ubuntu/ALT:  sudo apt-get install python3-tk")
+    print("  Fedora:             sudo dnf install python3-tkinter")
+    print("  openSUSE:           sudo zypper install python3-tk")
+    print("  Arch:               sudo pacman -S tk")
+    sys.exit(1)
 
 for _d in (
     os.path.dirname(os.path.realpath(__file__)),
