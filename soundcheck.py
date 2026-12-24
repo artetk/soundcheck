@@ -285,11 +285,23 @@ def _get_default_nodes():
         return "", ""
     return run_cmd(["pactl", "get-default-sink"]), run_cmd(["pactl", "get-default-source"])
 
+def _wait_and_set_sink(sink, timeout=5.0):
+    if not sink or not has_tool("pactl"):
+        return
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        sinks_out = run_cmd(["pactl", "list", "short", "sinks"])
+        if any(sink in line for line in sinks_out.splitlines()):
+            run_cmd_full(["pactl", "set-default-sink", sink])
+            return
+        time.sleep(0.3)
+    run_cmd_full(["pactl", "set-default-sink", sink])
+
 def _restore_default_nodes(sink, source):
     if not has_tool("pactl"):
         return
     if sink:
-        run_cmd_full(["pactl", "set-default-sink", sink])
+        _wait_and_set_sink(sink)
     if source and not is_denoise_enabled():
         run_cmd_full(["pactl", "set-default-source", source])
 
