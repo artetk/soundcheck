@@ -40,22 +40,25 @@
 * **Debian / Ubuntu / ALT Linux / LordOS:**
   ```bash
   sudo apt-get install python3-rich python3-tk alsa-utils
-```````````````````````
+  ```
 
 Используйте код с осторожностью.
 
 - **Fedora:**\
-  bash\
+  bash
+  ```
   sudo dnf install python3-rich python3-tkinter alsa-utils\
-  Используйте код с осторожностью.
+  ```
 - **openSUSE:**\
-  bash\
+  bash
+  ```
   sudo zypper install python3-rich python3-tk alsa-utils\
-  Используйте код с осторожностью.
+  ```
 - **Arch Linux:**\
-  bash\
+  bash
+  ```
   sudo pacman -S python-rich tk alsa-utils\
-  Используйте код с осторожностью.
+  ```
 
 ---
 
