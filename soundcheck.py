@@ -1,25 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-# soundcheck.py — диагностика и настройка звука Linux (PipeWire/WirePlumber/ALSA/KDE)
-# Один файл, Python 3.8+, фреймворк rich для TUI. Без shell=True.
+# soundcheck.py v0.0.1 — диагностика и настройка звука Linux (PipeWire/WirePlumber/ALSA/KDE)
+# Один файл, Python 3.8+, фреймворк rich для TUI.
 #
 # Возможности:
 #   * единая нумерация: строка дашборда = пункт меню [1]..[12]
 #   * коллизии конфигов системной/пользовательской области (красные/жёлтые);
-#     отсеивание системных шаблонов/примеров и повторов внутри одного файла;
-#     безопасная очистка пользовательских конфигов с созданием снапшота
+#     отсеивание системных шаблонов/примеров и повторов внутри одного файла
 #   * бэкап снапшотами с SHA-256 и откатом (восстановление + удаление созданного)
-#   * профили по задержкам с ограничением по классу CPU (единый 50-soundcheck-clock.conf)
-#   * быстрый фикс: энергосбережение (modinfo + SOF/ACPI), сброс ALSA Boost, буфер,
+#   * профили по задержкам с ограничением по классу CPU; выбор клавишей 1..4
+#   * быстрый фикс: энергосбережение (modinfo + SOF/ACPI), Boost, буфер,
 #     частота только АППАРАТНАЯ (без ресемплинга процессором): 48 кГц если
 #     карта умеет, иначе 44.1 кГц
-#   * VU-метр и sweep-тест: поиск порога клиппинга методом деления отрезка
-#     (3 итерации бисекции, 2 замера на шаг с запасом -3 дБ), предзапись тишины,
-#     проверка дребезга корпуса и расчёт рекомендуемой эквализации по полосам
-#   * шумоподавление (DeepFilterNet / RNNoise / Builtin EQ) с учётом CPU,
-#     версии PipeWire, MONO и автовозвратом громкости микрофона
-#   * отчёт JSON + человекочитаемый текст в домашней папке и лог ошибок с ротацией
-
+#   * VU-метр, sweep-тест с поиском порога клиппинга методом деления отрезка
+#     (4 итерации бисекции, 3 замера на шаг с учётом медианного разброса),
+#     предзапись тишины и проверка дребезга корпуса
+#   * шумоподавление (DeepFilterNet / RNNoise) с учётом CPU, версии PipeWire и MONO
+#   * отчёт JSON + человекочитаемый текст в домашней папке
 
 import os
 import re
@@ -360,9 +357,26 @@ def dump_hw_params(argv):
             return line.split(":", 1)[1].strip()
     return ""
 
+def _proc_hw_rate(key, card, dev):
+    direction = "p" if key == "playback" else "c"
+    p = f"/proc/asound/card{card}/pcm{dev}{direction}/sub0/hw_params"
+    try:
+        with open(p, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("rate:"):
+                    m = re.search(r"(\d+)", line)
+                    if m:
+                        return m.group(1)
+    except Exception:
+        pass
+    return ""
+
 def device_rates(tool, card, dev):
     rate_line = dump_hw_params(
         [tool, "-D", f"hw:{card},{dev}", "--dump-hw-params", "-d", "1", "/dev/null"])
+    if not rate_line:
+        key = "playback" if tool == "aplay" else "capture"
+        rate_line = _proc_hw_rate(key, card, dev)
     return parse_rate_line(rate_line)
 
 _RATES_CACHE = {"ts": 0.0, "val": None}
@@ -394,30 +408,56 @@ def scan_native_rates():
     _RATES_CACHE["val"] = (info, data)
     return info, data
 
-def rate_is_native(rate):
-    """Проверяет, поддерживает ли КАЖДОЕ устройство частоту без ресемплинга.
+def get_active_hw_devices():
+    """Возвращает множество hw:X,Y для текущих устройств по умолчанию в PipeWire."""
+    active = set()
+    if not has_tool("wpctl"):
+        return active
+    for target in ("@DEFAULT_AUDIO_SINK@", "@DEFAULT_AUDIO_SOURCE@"):
+        out = run_cmd(["wpctl", "inspect", target])
+        m_path = re.search(r'api\.alsa\.path\s*=\s*"?(hw:\d+,\d+)"?', out)
+        if m_path:
+            active.add(m_path.group(1))
+            continue
+        m_card = re.search(r'alsa\.card\s*=\s*"?(\d+)"?', out)
+        m_dev = re.search(r'alsa\.device\s*=\s*"?(\d+)"?', out)
+        if m_card:
+            active.add(f"hw:{m_card.group(1)},{m_dev.group(1) if m_dev else '0'}")
+    return active
 
-    Возвращает (ok, desc). Если данных нет — ok=True (не мешаем).
-    """
+def _target_devices(data):
+    """Возвращает активные ALSA-устройства (если найдены в PipeWire), иначе все."""
+    all_devs = data["playback"] + data["capture"]
+    active_hw = get_active_hw_devices()
+    if active_hw:
+        matched = [d for d in all_devs if d["hw"] in active_hw]
+        if matched:
+            return matched, True
+    return all_devs, False
+
+def rate_is_native(rate):
+    """Проверяет, поддерживает ли активное (или каждое) устройство частоту без ресемплинга."""
     _, data = scan_native_rates()
-    devices = data["playback"] + data["capture"]
+    devices, only_active = _target_devices(data)
     if not devices:
         return True, "аппаратные частоты не определены"
     bad = [d["hw"] for d in devices if not d[f"r{'44' if rate == 44100 else '48'}"]]
+    scope = "активных устройств" if only_active else "всех устройств"
     if not bad:
-        return True, f"{rate} Гц — аппаратная частота всех устройств (без ресемплинга)"
+        return True, f"{rate} Гц — аппаратная частота {scope} (без ресемплинга)"
     return False, f"{rate} Гц НЕ аппаратная для: {', '.join(bad)} (ресемплинг процессором)"
+
 def best_native_rate():
-    """Выбирает частоту: 48000 если поддерживается всеми устройствами,
-    иначе 44100, иначе 48000 по умолчанию."""
+    """Выбирает частоту под активные устройства PipeWire (или под все карты)."""
     _, data = scan_native_rates()
-    devices = data["playback"] + data["capture"]
+    devices, only_active = _target_devices(data)
     if not devices:
         return 48000, "частоты не определены — безопасное значение 48000"
+    scope = "активные устройства" if only_active else "все устройства"
     if all(d["r48"] for d in devices):
-        return 48000, "аппаратная (все устройства поддерживают 48000)"
+        return 48000, f"аппаратная ({scope} поддерживают 48000)"
     if all(d["r44"] for d in devices):
-        return 44100, "аппаратная (48000 не поддерживается всеми — старая плата)"
+        return 44100, f"аппаратная ({scope} работают на 44100)"
     return 48000, "частоты устройств различаются — безопасное значение 48000"
 
 # === ДИАГНОСТИКА ===
@@ -901,22 +941,23 @@ def fix_collisions(col):
     restart_pipewire_stack()
     wait_wp_ready()
 
-def clean_user_confs_flow():
+def clean_user_confs_flow(force=False):
     """Полная очистка пользовательских конфигов PipeWire/WirePlumber с бэкапом."""
     user_files = sorted(list_user_confs())
     if not user_files:
         console.print("[yellow]Пользовательских конфигов в ~/.config не найдено.[/yellow]")
         return
 
-    console.print("\n[bold yellow]Будут удалены следующие файлы пользователя:[/bold yellow]")
-    for p in user_files:
-        console.print(f"  • {p}")
+    if not force:
+        console.print("\n[bold yellow]Будут удалены следующие файлы пользователя:[/bold yellow]")
+        for p in user_files:
+            console.print(f"  • {p}")
 
-    ch = read_single_key("Подтвердить очистку (будет создан бэкап)? [y/n]: ",
-                         allowed={"y", "н", "n", "т", "\r", "\n"})
-    if ch not in ("y", "н"):
-        console.print("[dim]Очистка отменена.[/dim]")
-        return
+        ch = read_single_key("Подтвердить очистку (будет создан бэкап)? [y/n]: ",
+                             allowed={"y", "н", "n", "т", "\r", "\n"})
+        if ch not in ("y", "н"):
+            console.print("[dim]Очистка отменена.[/dim]")
+            return
 
     # 1. Сохраняем снапшот перед удалением
     make_backup(user_files, "очистка всех пользовательских конфигов")
@@ -2235,8 +2276,19 @@ def details_view(n):
                 console.print("[red]Некорректное число — изменение отменено.[/red]")
 def show_collisions():
     cols = collect_collisions()
+    user_confs = list_user_confs()
     if not cols:
         console.print("[green]Коллизий конфигов не обнаружено.[/green]")
+        if user_confs:
+            console.print(f"[dim]Активных пользовательских конфигов: {len(user_confs)}[/dim]")
+            ch = read_single_key(
+                "Очистить папку пользователя \\[c], быстрый принудительный сброс \\[f], отмена \\[n]: ",
+                allowed={"c", "с", "f", "а", "n", "т", "\r", "\n"}
+            )
+            if ch in ("c", "с"):
+                clean_user_confs_flow(force=False)
+            elif ch in ("f", "а"):
+                clean_user_confs_flow(force=True)
         return
     t = Table(title="Коллизии конфигов", box=box.ROUNDED)
     t.add_column("Уровень", width=8)
@@ -2254,24 +2306,27 @@ def show_collisions():
                   "без влияния на звук.[/dim]")
 
     red_fixable = any(c["level"] == "red" and c["fix"] for c in cols)
-    user_confs = list_user_confs()
 
     if red_fixable:
         ch = read_single_key(
-            "Исправить красные \\[y], очистить все конфиги пользователя \\[c], отмена \\[n]: ",
-            allowed={"y", "н", "c", "с", "n", "т", "\r", "\n"}
+            "Исправить красные \\[y], очистить конфиги \\[c], быстрый сброс \\[f], отмена \\[n]: ",
+            allowed={"y", "н", "c", "с", "f", "а", "n", "т", "\r", "\n"}
         )
         if ch in ("y", "н"):
             fix_collisions(cols)
         elif ch in ("c", "с"):
-            clean_user_confs_flow()
+            clean_user_confs_flow(force=False)
+        elif ch in ("f", "а"):
+            clean_user_confs_flow(force=True)
     elif user_confs:
         ch = read_single_key(
-            "Очистить папку с пользовательскими конфигами? \\[y/n]: ",
-            allowed={"y", "н", "n", "т", "\r", "\n"}
+            "Очистить конфиги пользователя \\[c], быстрый принудительный сброс \\[f], отмена \\[n]: ",
+            allowed={"c", "с", "f", "а", "n", "т", "\r", "\n"}
         )
-        if ch in ("y", "н"):
-            clean_user_confs_flow()
+        if ch in ("c", "с"):
+            clean_user_confs_flow(force=False)
+        elif ch in ("f", "а"):
+            clean_user_confs_flow(force=True)
     else:
         console.print("[dim]Жёлтые наложения исправления не требуют.[/dim]")
 
@@ -2325,8 +2380,19 @@ def main_loop():
             wait_action()
 
 # === CLI И ЗАПУСК ===
+def _script_description():
+    try:
+        with open(__file__, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("#") and "—" in s:
+                    return s.lstrip("# ").strip()
+    except Exception:
+        pass
+    return "Диагностика и настройка звука Linux"
+
 def main():
-    parser = argparse.ArgumentParser(description="Диагностика и настройка звука Linux (v3)")
+    parser = argparse.ArgumentParser(description=_script_description())
     parser.add_argument("--check", action="store_true", help="Дашборд без меню")
     parser.add_argument("--live", action="store_true", help="VU-метр")
     parser.add_argument("--fix", action="store_true", help="Быстрый фикс")
@@ -2336,6 +2402,7 @@ def main():
     parser.add_argument("--rollback", metavar="N", type=int, help="Откатить снапшот N")
     parser.add_argument("--report", action="store_true", help="Отчёт")
     parser.add_argument("--denoise", action="store_true", help="Шумодав вкл/выкл")
+    parser.add_argument("--reset", action="store_true", help="Принудительный сброс конфигов пользователя (с бэкапом)")
     args = parser.parse_args()
     if args.check:
         render_dashboard()
@@ -2376,6 +2443,8 @@ def main():
         export_report(); return
     if args.denoise:
         toggle_denoise(); return
+    if args.reset:
+        clean_user_confs_flow(force=True); return
     main_loop()
 
 if __name__ == "__main__":
