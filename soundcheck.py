@@ -280,13 +280,26 @@ def restart_pipewire_stack():
                 subprocess.Popen([daemon], stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)
 
+def _get_default_nodes():
+    if not has_tool("pactl"):
+        return "", ""
+    return run_cmd(["pactl", "get-default-sink"]), run_cmd(["pactl", "get-default-source"])
+
+def _restore_default_nodes(sink, source):
+    if not has_tool("pactl"):
+        return
+    if sink:
+        run_cmd_full(["pactl", "set-default-sink", sink])
+    if source and not is_denoise_enabled():
+        run_cmd_full(["pactl", "set-default-source", source])
+
 def wait_wp_ready(timeout=6.0):
     if not has_tool("wpctl"):
         time.sleep(2.0)
         return
     deadline = time.time() + timeout
     while time.time() < deadline:
-        st = run_cmd("wpctl status", timeout=4)
+        st = run_cmd(["wpctl", "status"], timeout=4)
         if "Audio" in st and re.search(r"alsa_(input|output)", st):
             time.sleep(1.2)
             return
@@ -699,9 +712,11 @@ def apply_profile(name, quantum):
     path = profile_apply_file(quantum, rate)
     if not any(f == PW_CLOCK_CONF for f in files):
         register_created(bk, path)
+    saved_sink, saved_src = _get_default_nodes()
     save_current_profile(name)
     restart_pipewire_stack()
     wait_wp_ready()
+    _restore_default_nodes(saved_sink, saved_src)
     r_native, _ = rate_is_native(rate)
     note = f"частота {rate} Гц ({rate_desc})" if r_native else \
            f"частота {rate} Гц — НЕ аппаратная, будет ресемплинг"
@@ -1258,6 +1273,7 @@ def set_mic_volume_pct(pct):
 
 
 def reset_all_alsa_boosts(preserve_mic_vol=True):
+    saved_sink, saved_src = _get_default_nodes()
     saved_vol = get_mic_volume_pct() if preserve_mic_vol else None
     reset_count = 0
     for cid, name, vals in get_boost_controls():
@@ -1272,6 +1288,7 @@ def reset_all_alsa_boosts(preserve_mic_vol=True):
             console.print(f"[yellow]Не удалось сбросить {name} (card {cid}): {err or 'см. лог'}[/yellow]")
     if preserve_mic_vol and saved_vol is not None:
         set_mic_volume_pct(saved_vol)
+    _restore_default_nodes(saved_sink, saved_src)
     return reset_count
 
 def get_speaker_volume_pct():
@@ -1638,6 +1655,17 @@ def sweep_test():
         console.print("[red]Нужны aplay и arecord (пакет alsa-utils).[/red]")
         return
 
+    denoise_was_on = is_denoise_enabled()
+    paused_conf = VOICE_FILTER_CONF + ".paused"
+    if denoise_was_on:
+        console.print("[yellow]Шумодав временно приостановлен для точной калибровки железа…[/yellow]")
+        os.replace(VOICE_FILTER_CONF, paused_conf)
+        restart_pipewire_stack()
+        wait_wp_ready()
+        prev_v = pop_denoise_prev_vol()
+        if prev_v is not None:
+            set_mic_volume_pct(prev_v)
+
     orig_spk = get_speaker_volume_pct()
     orig_mic = get_mic_volume_pct()
     orig_mic_str = f"{orig_mic}%" if orig_mic is not None else "не определён"
@@ -1809,6 +1837,17 @@ def sweep_test():
         if orig_mic is not None:
             set_mic_volume_pct(orig_mic)
         console.print(f"[yellow]Тест прерван. Исходный уровень микрофона ({orig_mic_str}) восстановлен.[/yellow]")
+    finally:
+        if denoise_was_on and os.path.isfile(paused_conf):
+            cur_hw_mic = get_mic_volume_pct()
+            os.replace(paused_conf, VOICE_FILTER_CONF)
+            save_denoise_prev_vol(cur_hw_mic if cur_hw_mic is not None else orig_mic)
+            restart_pipewire_stack()
+            wait_wp_ready()
+            if has_tool("pactl"):
+                run_cmd_full(["pactl", "set-default-source", "Clean_Mic_Source"])
+            set_mic_volume_pct(100)
+            console.print("[cyan]Шумодав автоматически включён обратно.[/cyan]")
 
 
 # === ШУМОДАВ ===
