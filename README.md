@@ -113,19 +113,19 @@ soundcheck-gui   # графическая оболочка
 bash
 
 ```
-mkdir -p ~/.local/share/applications && cat > ~/.local/share/applications/soundcheck.desktop << 'EOF'
-[Desktop Entry]
-Type=Application
-Name=Soundcheck
-GenericName=Диагностика и настройка звука
-Comment=Диагностика и настройка PipeWire, WirePlumber и ALSA
-Exec=soundcheck-gui
-Icon=audio-card
-Terminal=false
-Categories=AudioVideo;Audio;Settings;
-Keywords=sound;audio;pipewire;alsa;microphone;noise;звук;микрофон;
-EOF
-chmod +x ~/.local/share/applications/soundcheck.desktop && update-desktop-database ~/.local/share/applications 2>/dev/null || true
+mkdir -p ~/.local/share/applications && printf '%s\n' \
+  '[Desktop Entry]' \
+  'Type=Application' \
+  'Name=Soundcheck' \
+  'GenericName=Диагностика и настройка звука' \
+  'Comment=Диагностика и настройка PipeWire, WirePlumber и ALSA' \
+  'Exec=soundcheck-gui' \
+  'Icon=audio-card' \
+  'Terminal=false' \
+  'Categories=AudioVideo;Audio;Settings;' \
+  'Keywords=sound;audio;pipewire;alsa;microphone;noise;звук;микрофон;' \
+  > ~/.local/share/applications/soundcheck.desktop && chmod +x ~/.local/share/applications/soundcheck.desktop
+
 ```
 
 
