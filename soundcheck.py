@@ -64,15 +64,16 @@ LEGACY_CLOCK_CONFS = [
 ]
 
 SAMPLE_RATE = 48000
-SWEEP_DURATION = 5.0
+SWEEP_DURATION = 3.0
 SWEEP_F0, SWEEP_F1 = 60.0, 8000.0
-BISECT_ITERS = 4
+BISECT_ITERS = 3
 MAX_SWEEP_RUNS = 2
 MEAS_PER_ITER = 3
 RATTLE_RATIO = 3.0
 SPEAKER_LEVEL = 60
 SILENCE_SEC = 0.8
 CLIP_LEVEL = 92.0
+DEFAULT_SAFE_MIC_PCT = 25
 
 BASE_DIR = os.path.expanduser("~/.local/share/soundcheck")
 BACKUP_DIR = os.path.join(BASE_DIR, "backups")
@@ -95,6 +96,14 @@ stop_audio_thread = False
 last_sweep_report = None
 
 # === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
+def recommended_mic_pct():
+    """Возвращает уровень из последнего sweep-теста или безопасные 25%."""
+    if last_sweep_report:
+        for run in reversed(last_sweep_report):
+            if run.get("clip_threshold"):
+                return int(run["clip_threshold"])
+    return DEFAULT_SAFE_MIC_PCT
+
 def handle_sigint(signum, frame):
     global stop_audio_thread
     stop_audio_thread = True
@@ -1088,14 +1097,20 @@ def get_mic_volume_pct():
 
 def set_mic_volume_pct(pct):
     pct = max(5, min(100, int(pct)))
+    # 1. PipeWire / WirePlumber (системный ползунок KDE)
     if has_tool("wpctl"):
-        run_cmd(f"wpctl set-volume @DEFAULT_AUDIO_SOURCE@ {pct / 100.0:.2f}")
-    elif has_tool("pactl"):
-        run_cmd(f"pactl set-source-volume @DEFAULT_SOURCE@ {pct}% 2>/dev/null")
+        run_cmd(f"LC_ALL=C wpctl set-volume @DEFAULT_AUDIO_SOURCE@ {pct / 100.0:.2f}")
+    # 2. PulseAudio-совместимый слой (на случай, если default source не обновился)
+    if has_tool("pactl"):
+        run_cmd(f"LC_ALL=C pactl set-source-volume @DEFAULT_SOURCE@ {pct}% 2>/dev/null")
         src = pactl_default_source()
         if src:
-            run_cmd(f"pactl set-source-volume {shlex.quote(src)} {pct}%")
+            run_cmd(f"LC_ALL=C pactl set-source-volume {shlex.quote(src)} {pct}%")
+    # 3. Аппаратный регулятор Capture в ALSA (если доступен)
+    if has_tool("amixer"):
+        run_cmd(f"amixer sset Capture {pct}% unmute 2>/dev/null")
     return pct
+
 
 def reset_all_alsa_boosts(preserve_mic_vol=True):
     saved_vol = get_mic_volume_pct() if preserve_mic_vol else None
@@ -1137,10 +1152,13 @@ def quick_fix():
     console.print("[bold]Быстрый фикс плохих параметров[/bold]\n")
     rate, rate_desc = best_native_rate()
     r_native, r_note = rate_is_native(rate)
+    target_mic = recommended_mic_pct()
+    mic_src = "по sweep-тесту" if last_sweep_report else "безопасный базовый"
+
     fixes = [
         ("1", "Отключение энергосбережения (с проверкой совместимости CPU/платформы)"),
         ("2", "Сброс ALSA Boost в 0"),
-        ("3", "Уровень микрофона 55%"),
+        ("3", f"Уровень микрофона {target_mic}% ({mic_src})"),
         ("4", f"Стандартный буфер: quantum 1024, частота {rate} Гц ({rate_desc})"),
         ("a", "Применить все"),
         ("q", "Отмена"),
@@ -1165,8 +1183,8 @@ def quick_fix():
         n = reset_all_alsa_boosts()
         console.print(f"[green]Сброшено Boost-регуляторов: {n}[/green]")
     if ch == "3" or apply_all:
-        set_mic_volume_pct(55)
-        console.print("[green]Микрофон: 55%[/green]")
+        set_mic_volume_pct(target_mic)
+        console.print(f"[green]Микрофон: {target_mic}% ({mic_src})[/green]")
     if ch == "4" or apply_all:
         files_to_backup = [
             f for f in [PW_CLOCK_CONF] + LEGACY_CLOCK_CONFS
@@ -1191,6 +1209,7 @@ def quick_fix():
         wait_wp_ready()
         console.print(f"[green]Буфер 1024 и частота {rate} Гц записаны в "
                       f"единый конфиг ({os.path.basename(PW_CLOCK_CONF)}).[/green]")
+
 
     if ch == "q" or not ch:
         return
@@ -1376,39 +1395,42 @@ def measure_peak_during_tone(freq=1000.0, dur=0.8):
             except Exception:
                 pass
         shutil.rmtree(tmp, ignore_errors=True)
-def find_clip_threshold_bisect(max_iters=BISECT_ITERS):
-    """Определяет максимальный уровень громкости микрофона (%), при котором
-    сигнал только начинает клипповать (CLIP_LEVEL), методом деления отрезка
-    пополам (бисекция) за max_iters итераций с учётом медианного разброса."""
-    low, high = 5, 100
-    best_safe = low
+
+def find_clip_threshold_bisect(max_iters=3):
+    """Быстрый поиск порога клиппинга (за 3 шага) с последующим
+    снижением на -8 дБ (коэффициент ~0.4) для чистого запаса."""
+    low, high = 5, 50
+    best_safe = 20
     clip_detected = False
+    calib_limit = 80.0
     log = []
 
     for it in range(1, max_iters + 1):
-        mid = (low + high) // 2
+        mid = 25 if it == 1 else (low + high) // 2
+        if mid <= low or mid >= high:
+            break
         set_mic_volume_pct(mid)
-        time.sleep(0.15)
+        time.sleep(0.1)
+
         peaks = []
-        for _ in range(MEAS_PER_ITER):
-            p = measure_peak_during_tone()
+        for _ in range(2):
+            p = measure_peak_during_tone(freq=1000.0, dur=0.5)
             if p is not None:
                 peaks.append(p)
         if not peaks:
             log.append((it, mid, None, None, "замер не удался"))
             break
-        s_peaks = sorted(peaks)
-        med = s_peaks[len(s_peaks) // 2]
-        spread = s_peaks[-1] - s_peaks[0]
-        # Учитываем половину медианного разброса как запас от случайного пика
-        eff_peak = med + spread * 0.5
-        if eff_peak >= CLIP_LEVEL:
+
+        med = max(peaks)
+        spread = max(peaks) - min(peaks)
+
+        if med >= calib_limit:
             clip_detected = True
-            act = f"клиппинг ({eff_peak:.1f}% ≥ {CLIP_LEVEL:.0f}%) → сужаем вниз [{low}..{mid}]"
+            act = f"перегруз ({med:.1f}% ≥ {calib_limit:.0f}%) → вниз [{low}..{mid}]"
             high = mid
         else:
             best_safe = mid
-            act = f"чисто ({eff_peak:.1f}% < {CLIP_LEVEL:.0f}%) → поднимаем [{mid}..{high}]"
+            act = f"чисто ({med:.1f}% < {calib_limit:.0f}%) → вверх [{mid}..{high}]"
             low = mid
         log.append((it, mid, med, spread, act))
         if high - low <= 2:
@@ -1416,10 +1438,56 @@ def find_clip_threshold_bisect(max_iters=BISECT_ITERS):
 
     if not log or log[-1][2] is None:
         return None, False, log
-    # Если клиппинг был найден на отрезке — берём границу с небольшим запасом (-3%)
-    target_vol = max(5, best_safe - 3) if clip_detected else best_safe
+
+    # Снижаем найденный порог на -8 дБ (10^(-8/20) ≈ 0.40), но не ниже 10%
+    raw_threshold = high if clip_detected else best_safe
+    target_vol = max(10, int(round(raw_threshold * 0.40)))
     set_mic_volume_pct(target_vol)
     return target_vol, clip_detected, log
+
+
+    # Итоговый уровень с небольшим запасом (-2%)
+    target_vol = max(5, best_safe - 2) if clip_detected else best_safe
+    set_mic_volume_pct(target_vol)
+    return target_vol, clip_detected, log
+
+
+def suggest_eq_from_bands(bands_dict):
+    """Рассчитывает рекомендуемую коррекцию эквалайзера (в дБ) по результатам свипа.
+    Опорная полоса — середина 250-1000 Гц (индекс 2 в BANDS)."""
+    ref_label = BANDS[2][0]  # "250-1000 Гц (Середина / голос)"
+    ref_val = bands_dict.get(ref_label, 0.0)
+    if ref_val <= 0.1:
+        return []
+
+    eq_bands = [
+        ("60–120 Гц",   BANDS[0][0], "Саб-бас (глубина)"),
+        ("120–250 Гц",  BANDS[1][0], "Верхний бас / корпус"),
+        ("250–1000 Гц", BANDS[2][0], "Середина (опорная)"),
+        ("1–4 кГц",     BANDS[3][0], "Разборчивость / вокал"),
+        ("4–8 кГц",     BANDS[4][0], "Высокие / воздух"),
+    ]
+
+    result = []
+    for short_hz, full_label, desc in eq_bands:
+        val = bands_dict.get(full_label, ref_val)
+        if full_label == ref_label or val <= 0.05:
+            gain_db = 0.0
+        else:
+            # Сколько нужно добавить/убавить, чтобы выровнять полосу к опорной середине
+            raw_db = 20.0 * math.log10(ref_val / val)
+            # Ограничиваем безопасным диапазоном [-6.0 .. +6.0] дБ и шагом 0.5 дБ
+            clamped = max(-6.0, min(6.0, raw_db))
+            gain_db = round(clamped * 2.0) / 2.0
+            if abs(gain_db) < 1.0:
+                gain_db = 0.0
+        result.append({
+            "freq": short_hz,
+            "desc": desc,
+            "measured": val,
+            "gain_db": gain_db,
+        })
+    return result
 
 def sweep_test():
     global last_sweep_report
@@ -1427,11 +1495,24 @@ def sweep_test():
     if not has_tool("aplay") or not has_tool("arecord"):
         console.print("[red]Нужны aplay и arecord (пакет alsa-utils).[/red]")
         return
-    input("Нажмите Enter для старта (тишина в комнате желательна)… ")
+
     orig_spk = get_speaker_volume_pct()
     orig_mic = get_mic_volume_pct()
+    orig_mic_str = f"{orig_mic}%" if orig_mic is not None else "не определён"
+    orig_spk_str = f"{orig_spk}%" if orig_spk is not None else "не определён"
+
+    console.print(Panel(
+        f"Текущий уровень микрофона в системе: [bold cyan]{orig_mic_str}[/bold cyan]\n"
+        f"Текущий уровень динамиков в системе: [bold cyan]{orig_spk_str}[/bold cyan]",
+        title="Исходные параметры системы",
+        border_style="cyan"
+    ))
+
+    input("Нажмите Enter для старта (тишина в комнате желательна)… ")
+
+    final_mic = None
     set_speaker_volume_pct(SPEAKER_LEVEL)
-    console.print(f"Динамики: {SPEAKER_LEVEL}%. Поиск порога клиппинга микрофона "
+    console.print(f"Динамики установлены на {SPEAKER_LEVEL}%. Поиск порога клиппинга микрофона "
                   f"(деление отрезка, макс. {BISECT_ITERS} итерации)…")
     try:
         mic_vol, clip_found, iters = find_clip_threshold_bisect()
@@ -1454,10 +1535,10 @@ def sweep_test():
             console.print("[red]Уровень микрофона измерить не удалось — тест прерван.[/red]")
             return
 
-        if clip_found:
-            console.print(f"[bold green]Граница клиппинга найдена. Оптимальный предклиппинговый уровень: {mic_vol}%[/bold green]")
-        else:
-            console.print(f"[bold yellow]Клиппинг не достигнут даже на максимуме шкалы. Рабочий уровень: {mic_vol}%[/bold yellow]")
+        final_mic = mic_vol
+        console.print(
+            f"[bold green]Калибровка завершена. С учётом запаса -8 дБ установлен рабочий уровень: {mic_vol}%[/bold green]"
+        )
 
         tmp = tempfile.mkdtemp(prefix="soundcheck_sweep_")
         runs = []
@@ -1491,32 +1572,40 @@ def sweep_test():
                 if not samples:
                     console.print("[red]Запись свипа не удалась.[/red]")
                     break
+
                 bp = band_powers(samples, SAMPLE_RATE)
                 low = bp[BANDS[1][0]]
                 mid = bp[BANDS[2][0]]
                 ratio = (low / mid) if mid > 0 else 0.0
                 peak = max(abs(s) for s in samples) / 32767 * 100
                 rattle = ratio > RATTLE_RATIO
+                clipped_sweep = peak >= CLIP_LEVEL
+
                 runs.append({"run": run, "peak": peak, "noise": noise,
                              "bands": bp, "ratio": ratio, "rattle": rattle,
                              "mic": mic_vol, "clip_threshold": mic_vol})
                 console.print(f"Прогон {run}: пик {peak:.1f}%, шум {noise:.1f}%, "
                               f"низ/середина {ratio:.2f}"
+                              + ("  [red]КЛИППИНГ[/red]" if clipped_sweep else "")
                               + ("  [red]ДРЕБЕЗГ[/red]" if rattle else ""))
+
                 if rattle:
                     console.print(f"[yellow]Обнаружена граница дребезга корпуса "
                                   f"(низ/середина > {RATTLE_RATIO:.1f}).[/yellow]")
                     break
-                if run < MAX_SWEEP_RUNS:
-                    mic_vol = max(5, mic_vol - 5)
+
+                if clipped_sweep and run < MAX_SWEEP_RUNS:
+                    mic_vol = max(5, int(round(mic_vol * 0.75)))
+                    console.print(f"[yellow]На свипе обнаружен перегруз (пик {peak:.1f}%) — снижаем микрофон до {mic_vol}% и повторяем…[/yellow]")
                     set_mic_volume_pct(mic_vol)
                     time.sleep(0.4)
+                    continue
+
+                if not clipped_sweep:
+                    break
         finally:
-            if orig_spk is not None:
-                set_speaker_volume_pct(orig_spk)
-            if orig_mic is not None:
-                set_mic_volume_pct(orig_mic)
-            console.print("[dim]Исходные уровни динамиков и микрофона восстановлены.[/dim]")
+            if runs:
+                final_mic = runs[-1]["mic"]
             shutil.rmtree(tmp, ignore_errors=True)
 
         if runs:
@@ -1530,12 +1619,55 @@ def sweep_test():
             console.print(t)
             if not runs[-1]["rattle"]:
                 console.print("[green]Дребезг не обнаружен во всех прогонах.[/green]")
+
+            eq_rec = suggest_eq_from_bands(runs[-1]["bands"])
+            if eq_rec:
+                runs[-1]["recommended_eq"] = eq_rec
+                eq_table = Table(
+                    title="Рекомендуемая эквализация",
+                    box=box.ROUNDED
+                )
+                eq_table.add_column("Полоса", style="bold cyan")
+                eq_table.add_column("Назначение")
+                eq_table.add_column("Поправка, дБ", justify="right")
+                eq_table.add_column("Комментарий")
+
+                for item in eq_rec:
+                    g = item["gain_db"]
+                    if g > 0:
+                        g_str = f"[bold green]+{g:.1f} дБ[/bold green]"
+                        note = "компенсация провала"
+                    elif g < 0:
+                        g_str = f"[bold yellow]{g:.1f} дБ[/bold yellow]"
+                        note = "подавление резонанса/пика"
+                    else:
+                        g_str = "[dim]0.0 дБ[/dim]"
+                        note = "в норме"
+                    eq_table.add_row(item["freq"], item["desc"], g_str, note)
+
+                console.print(eq_table)
+
+        if orig_spk is not None:
+            set_speaker_volume_pct(orig_spk)
+        if final_mic is not None:
+            set_mic_volume_pct(final_mic)
+            actual_after = get_mic_volume_pct()
+            actual_str = f"{actual_after}%" if actual_after is not None else f"{final_mic}%"
+            console.print(Panel(
+                f"Исходный уровень микрофона: [yellow]{orig_mic_str}[/yellow]\n"
+                f"Полученный оптимальный уровень (-8 дБ): [bold green]{actual_str}[/bold green] (применён в системе)\n"
+                f"Громкость динамиков восстановлена: [dim]{orig_spk_str}[/dim]",
+                title="Итоги настройки микрофона",
+                border_style="green"
+            ))
+
     except KeyboardInterrupt:
         if orig_spk is not None:
             set_speaker_volume_pct(orig_spk)
         if orig_mic is not None:
             set_mic_volume_pct(orig_mic)
-        console.print("[yellow]Тест прерван, уровни восстановлены.[/yellow]")
+        console.print(f"[yellow]Тест прерван. Исходный уровень микрофона ({orig_mic_str}) восстановлен.[/yellow]")
+
 
 # === ШУМОДАВ ===
 def find_ladspa_plugins():
@@ -1789,6 +1921,11 @@ def export_report():
                         f"пик {r['peak']:.1f}%, шум {r['noise']:.1f}%, "
                         f"низ/сер {r['ratio']:.2f}, "
                         f"дребезг: {'да' if r['rattle'] else 'нет'}\n")
+                if r.get("recommended_eq"):
+                    eq_line = ", ".join(
+                        f"{e['freq']} {e['gain_db']:+.1f} дБ" for e in r["recommended_eq"]
+                    )
+                    f.write(f"    Рекомендуемый EQ: {eq_line}\n")
     console.print(f"[green]Отчёт сохранён:[/green] {jpath}")
     console.print(f"[green]                [/green] {tpath}")
     return jpath, tpath
