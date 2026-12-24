@@ -35,6 +35,8 @@
 * Библиотека **`rich`** для терминального интерфейса и **`python3-tk`** (Tkinter) для графической оболочки
 * Утилиты **`alsa-utils`** (`aplay`, `arecord`, `amixer`) и **`pipewire` / `wireplumber`** (`wpctl`, `pw-metadata`)
 
+---
+
 ### Установка пакетов в популярных дистрибутивах
 
 * **Debian / Ubuntu / ALT Linux / LordOS:**
@@ -102,8 +104,6 @@ soundcheck       # консольная версия
 soundcheck-gui   # графическая оболочка
 ```
 
-Используйте код с осторожностью.
-
 *(Если команды не найдены, убедитесь, что* *`~/.local/bin`* *добавлен в* *`PATH`, либо запускайте напрямую:* *`~/.local/bin/soundcheck`* */* *`~/.local/bin/soundcheck-gui`)*
 
 **Создание ярлыка в меню приложений (KDE Plasma / XDG)**
@@ -128,7 +128,6 @@ EOF
 chmod +x ~/.local/share/applications/soundcheck.desktop && update-desktop-database ~/.local/share/applications 2>/dev/null || true
 ```
 
-Используйте код с осторожностью.
 
 **Вариант 2: Системная установка (для всех пользователей)**
 
@@ -141,8 +140,6 @@ sudo chmod +x /usr/local/bin/soundcheck.py /usr/local/bin/soundcheck-gui && \
 sudo ln -sf /usr/local/bin/soundcheck.py /usr/local/bin/soundcheck
 ```
 
-Используйте код с осторожностью.
-
 **Вариант 3: Разовый запуск TUI без установки**
 
 bash
@@ -151,7 +148,6 @@ bash
 curl -fsSL https://raw.githubusercontent.com/artetk/soundcheck/refs/heads/main/soundcheck.py | python3 -
 ```
 
-Используйте код с осторожностью.
 
 ---
 
