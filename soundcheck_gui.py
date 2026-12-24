@@ -13,12 +13,26 @@ try:
     import tkinter as tk
     from tkinter import ttk, messagebox
 except ImportError:
-    print("Модуль 'tkinter' не установлен. Установите его одной из команд:")
-    print("  Debian/Ubuntu/ALT:  sudo apt-get install python3-tk")
-    print("  Fedora:             sudo dnf install python3-tkinter")
-    print("  openSUSE:           sudo zypper install python3-tk")
-    print("  Arch:               sudo pacman -S tk")
-    sys.exit(1)
+    pkg = "python3-tkinter" if shutil.which("dnf") else ("tk" if shutil.which("pacman") else "python3-tk")
+    cmd = (["apt-get", "install", "-y", pkg] if shutil.which("apt-get") else
+           ["dnf", "install", "-y", pkg] if shutil.which("dnf") else
+           ["zypper", "install", "-y", pkg] if shutil.which("zypper") else
+           ["pacman", "-S", "--noconfirm", pkg] if shutil.which("pacman") else None)
+    print(f"Модуль 'tkinter' не установлен (требуется пакет {pkg}).")
+    installed = False
+    if cmd and sys.stdin.isatty():
+        try:
+            ans = input(f"Установить автоматически ({' '.join(cmd)})? [y/n]: ").strip().lower()
+            if ans in ("y", "д", "н", "yes", "да"):
+                elev = ["sudo"] if (os.geteuid() != 0 and shutil.which("sudo")) else (["pkexec"] if (os.geteuid() != 0 and shutil.which("pkexec")) else [])
+                installed = (subprocess.run([*elev, *cmd], check=False).returncode == 0)
+        except (EOFError, KeyboardInterrupt):
+            print()
+    if installed:
+        import tkinter as tk
+        from tkinter import ttk, messagebox
+    else:
+        sys.exit(1)
 
 for _d in (
     os.path.dirname(os.path.realpath(__file__)),
