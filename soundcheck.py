@@ -1877,7 +1877,7 @@ def toggle_denoise():
 
     if selected == "deepfilter":
         engine_name = "DeepFilterNet"
-        p_path = plugins["deepfilter"]a
+        p_path = plugins["deepfilter"]
         is_user_local = p_path.startswith(os.path.expanduser("~/.local"))
         plugin_ref = "libdeep_filter_ladspa" if (use_short_plugin_name and not is_user_local) else p_path
         plugin_node = ('{ type = ladspa name = DeepFilterNet plugin = '
