@@ -285,13 +285,15 @@ def _get_default_nodes():
         return "", ""
     return run_cmd(["pactl", "get-default-sink"]), run_cmd(["pactl", "get-default-source"])
 
-def _wait_and_set_sink(sink, timeout=5.0):
+def _wait_and_set_sink(sink, timeout=6.0):
     if not sink or not has_tool("pactl"):
         return
     deadline = time.time() + timeout
     while time.time() < deadline:
         sinks_out = run_cmd(["pactl", "list", "short", "sinks"])
         if any(sink in line for line in sinks_out.splitlines()):
+            run_cmd_full(["pactl", "set-default-sink", sink])
+            time.sleep(0.6)
             run_cmd_full(["pactl", "set-default-sink", sink])
             return
         time.sleep(0.3)
@@ -1650,6 +1652,12 @@ def sweep_test():
         console.print("[red]Нужны aplay и arecord (пакет alsa-utils).[/red]")
         return
 
+    env_sink = os.environ.get("SOUNDCHECK_TARGET_SINK", "").strip()
+    cur_sink, _ = _get_default_nodes()
+    saved_sink = env_sink or cur_sink
+    if env_sink:
+        _wait_and_set_sink(env_sink)
+
     denoise_was_on = is_denoise_enabled()
     paused_conf = VOICE_FILTER_CONF + ".paused"
     if denoise_was_on:
@@ -1657,6 +1665,7 @@ def sweep_test():
         os.replace(VOICE_FILTER_CONF, paused_conf)
         restart_pipewire_stack()
         wait_wp_ready()
+        _wait_and_set_sink(saved_sink)
         prev_v = pop_denoise_prev_vol()
         if prev_v is not None:
             set_mic_volume_pct(prev_v)
@@ -1839,6 +1848,7 @@ def sweep_test():
             save_denoise_prev_vol(cur_hw_mic if cur_hw_mic is not None else orig_mic)
             restart_pipewire_stack()
             wait_wp_ready()
+            _wait_and_set_sink(saved_sink)
             if has_tool("pactl"):
                 run_cmd_full(["pactl", "set-default-source", "Clean_Mic_Source"])
             set_mic_volume_pct(100)
