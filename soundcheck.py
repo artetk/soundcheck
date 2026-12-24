@@ -526,27 +526,28 @@ def profile_available(min_cores):
     return get_cpu_category() != "ULV" or min_cores == 0
 
 def profile_apply_file(quantum, rate=None):
-    """Пишет квант (и опционально частоту) в единый пользовательский конфиг."""
-    d = os.path.dirname(PW_CLOCK_CONF)
+    """Пишет квант (и опционально частоту) в пользовательский конфиг."""
+    d = os.path.expanduser("~/.config/pipewire/pipewire.conf.d")
     os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "51-soundcheck-profile.conf")
     if rate:
-        body = (f"# soundcheck: настройки буфера и частоты\n"
-                f"context.properties = {{\n"
+        body = (f"context.properties = {{\n"
                 f"    default.clock.rate = {rate}\n"
+                f"    default.clock.allowed-rates = [ 44100 48000 ]\n"
                 f"    default.clock.quantum = {quantum}\n"
                 f"    default.clock.min-quantum = {quantum}\n"
                 f"    default.clock.max-quantum = {quantum}\n"
                 f"}}\n")
     else:
         body = (f"context.properties = {{\n"
+                f"    default.clock.allowed-rates = [ 44100 48000 ]\n"
                 f"    default.clock.quantum = {quantum}\n"
                 f"    default.clock.min-quantum = {quantum}\n"
                 f"    default.clock.max-quantum = {quantum}\n"
                 f"}}\n")
-    with open(PW_CLOCK_CONF, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.write(body)
-    return PW_CLOCK_CONF
-
+    return path
 
 def select_profile():
     """Выбор профиля КЛАВИШЕЙ 1..N (доступные) или вводом имени."""
@@ -623,7 +624,7 @@ def parse_conf_keys(path):
         res["max_quanta"].append(int(m.group(1)))
     for m in re.finditer(r"\baudio\.rate\s*=\s*(\d+)", clean_txt):
         res["audio_rates"].append(int(m.group(1)))
-    for m in re.finditer(r"audio\.allowed-rates\s*=\s*\[([^\]]*)\]", clean_txt):
+        for m in re.finditer(r"(?:(?:default\.)?clock|audio)\.allowed-rates\s*=\s*\[([^\]]*)\]", clean_txt):
         res["allowed"].extend(int(x) for x in re.findall(r"\d+", m.group(1)))
     return res
 
@@ -818,7 +819,9 @@ def fix_collisions(col):
                     with open(p, "r", errors="ignore") as f:
                         txt = f.read()
                     txt = re.sub(r"(default\.)?clock\.rate\s*=\s*\d+",
-                                 f"default.clock.rate = {rate}", txt)
+                                 f"default.clock.rate = {rate}\n    default.clock.allowed-rates = [ 44100 48000 ]", txt)
+                    txt = re.sub(r"((?:default\.)?clock\.allowed-rates\s*=\s*\[[^\]]*\])(?:\s*(?:default\.)?clock\.allowed-rates\s*=\s*\[[^\]]*\])+",
+                                 r"\1", txt)
                     txt = re.sub(r"\baudio\.rate\s*=\s*\d+",
                                  f"audio.rate = {rate}", txt)
                     with open(p, "w", encoding="utf-8") as f:
@@ -1230,9 +1233,6 @@ def quick_fix():
         console.print(f"[green]Буфер 1024 и частота {rate} Гц записаны в "
                       f"единый конфиг ({os.path.basename(PW_CLOCK_CONF)}).[/green]")
 
-
-    if ch == "q" or not ch:
-        return
 # === VU-МЕТР ===
 def vu_meter():
     global mic_peak_pct, stop_audio_thread
