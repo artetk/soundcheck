@@ -382,12 +382,18 @@ class SoundcheckGUI(tk.Tk):
         self.run_bg(task)
 
     def on_run_sweep_term(self):
+        sink_name = self.sink_map.get(self.sink_var.get()) or ""
+        if sink_name and sc.has_tool("pactl"):
+            sc.run_cmd_full(["pactl", "set-default-sink", sink_name])
         script_path = os.path.abspath(sc.__file__)
+        env = os.environ.copy()
+        if sink_name:
+            env["SOUNDCHECK_TARGET_SINK"] = sink_name
         cmd = f'"{sys.executable}" "{script_path}" --sweep; echo ""; printf "Нажмите Enter для закрытия окна..."; read _'
         for term in ("konsole", "gnome-terminal", "xfce4-terminal", "xterm"):
             if shutil.which(term):
                 flag = "-e" if term != "gnome-terminal" else "--"
-                subprocess.Popen([term, flag, "sh", "-c", cmd])
+                subprocess.Popen([term, flag, "sh", "-c", cmd], env=env)
                 self.log(f"Sweep-тест запущен в {term}.")
                 return
         messagebox.showinfo("Терминал", f"Запустите в терминале:\npython3 {script_path} --sweep")
