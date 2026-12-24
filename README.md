@@ -41,9 +41,6 @@
   ```bash
   sudo apt-get install python3-rich python3-tk alsa-utils
   ```
-
-Используйте код с осторожностью.
-
 - **Fedora:**\
   bash
   ```
