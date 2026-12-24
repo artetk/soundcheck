@@ -412,9 +412,14 @@ class SoundcheckGUI(tk.Tk):
         if sink_name:
             env["SOUNDCHECK_TARGET_SINK"] = sink_name
         cmd = f'"{sys.executable}" "{script_path}" --sweep; echo ""; printf "Нажмите Enter для закрытия окна..."; read _'
-        for term in ("konsole", "gnome-terminal", "xfce4-terminal", "xterm"):
+        terms = (
+            "x-terminal-emulator", "konsole", "xfce4-terminal",
+            "mate-terminal", "lxterminal", "qterminal", "tilix",
+            "gnome-terminal", "kitty", "alacritty", "xterm"
+        )
+        for term in terms:
             if shutil.which(term):
-                flag = "-e" if term != "gnome-terminal" else "--"
+                flag = "--" if term in ("gnome-terminal", "tilix") else "-e"
                 subprocess.Popen([term, flag, "sh", "-c", cmd], env=env)
                 self.log(f"Sweep-тест запущен в {term}.")
                 return
