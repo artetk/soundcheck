@@ -1,19 +1,46 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # soundcheck_gui.py — графическая оболочка (Tkinter) для soundcheck.py
+#
+# Особенности:
+#   * лаконичная монохромная карточная раскладка: статусы — пиктограммами,
+#     ключевые действия — крупными кнопками, подробности — по наведению;
+#   * прямой коннект к soundcheck.py (импорт модуля): статусы читаются из тех
+#     же функций, что и TUI (check_* / autoboost_status / bridge_http_status /
+#     component_status), управление вызывает те же действия — без разбора
+#     текста TUI и без промежуточных файлов;
+#   * автоустановщик недостающих компонентов (шумодав RNNoise/DeepFilterNet,
+#     alsa-utils, rich, tkinter, pipewire/wireplumber, EasyEffects) с окном
+#     установщика: ввод пароля sudo, живой журнал процесса, прогресс.
 
 import os
 import sys
 import re
 import struct
 import shutil
+import socket
 import threading
 import subprocess
+import queue
 try:
     import tkinter as tk
     from tkinter import ttk, messagebox
 except ImportError:
-    pkg = "python3-tkinter" if shutil.which("dnf") else ("tk" if shutil.which("pacman") else "python3-tk")
+    # имена пакетов по дистрибутиву: ALT Linux (rpm+apt) — python3-modules-tkinter,
+    # Fedora/RHEL — python3-tkinter, Arch — tk, Debian/Ubuntu/openSUSE — python3-tk
+    def _pkg_name():
+        try:
+            rel = open("/etc/os-release", "r", errors="ignore").read().lower()
+        except Exception:
+            rel = ""
+        if shutil.which("pacman"):
+            return "tk"
+        if "alt" in rel or (shutil.which("apt-get") and not shutil.which("dpkg-query") and shutil.which("rpm")):
+            return "python3-modules-tkinter"
+        if shutil.which("dnf"):
+            return "python3-tkinter"
+        return "python3-tk"
+    pkg = _pkg_name()
     cmd = (["apt-get", "install", "-y", pkg] if shutil.which("apt-get") else
            ["dnf", "install", "-y", pkg] if shutil.which("dnf") else
            ["zypper", "install", "-y", pkg] if shutil.which("zypper") else
@@ -34,13 +61,18 @@ except ImportError:
     else:
         sys.exit(1)
 
+_here = os.path.dirname(os.path.realpath(__file__))
 for _d in (
-    os.path.dirname(os.path.realpath(__file__)),
     os.path.expanduser("~/.local/bin"),
     os.path.expanduser("~/.local/share/soundcheck"),
+    _here,
 ):
     if os.path.isdir(_d) and _d not in sys.path:
         sys.path.insert(0, _d)
+# приоритет: каталог самого GUI (соседний soundcheck.py) — первым
+if _here in sys.path:
+    sys.path.remove(_here)
+sys.path.insert(0, _here)
 
 try:
     import soundcheck as sc
@@ -48,126 +80,529 @@ except ImportError:
     print("Ошибка: не найден модуль soundcheck.py (положите его рядом с GUI или в ~/.local/bin)")
     sys.exit(1)
 
+# === ПАЛИТРА И ПИКТОГРАММЫ (монохром) ======================================
+BG = "#0f172a"          # фон окна
+CARD = "#1e293b"        # карточка
+CARD_HOVER = "#273549"
+FG = "#e2e8f0"
+FG_DIM = "#94a3b8"
+FG_OK = "#a7f3d0"       # светлый зелёный (монохромная подсветка «хорошо»)
+FG_WARN = "#fde68a"
+FG_ERR = "#fecaca"
+BORDER = "#334155"
+
+# Пиктограммы нарисованы через Canvas: простые фигуры, не зависят от шрифтов.
+PICTO_CHECK = "check"
+PICTO_WARN = "warn"
+PICTO_ERR = "err"
+PICTO_OFF = "off"
+
+
+class PicIcon(tk.Canvas):
+    """Маленькая векторная пиктограмма (монохром) на Canvas."""
+
+    def __init__(self, parent, kind="ok", size=34, bg=CARD, **kw):
+        super().__init__(parent, width=size, height=size, bg=bg,
+                         highlightthickness=0, bd=0, **kw)
+        self.size = size
+        self.kind = kind
+        self._draw()
+
+    def set_kind(self, kind):
+        if kind != self.kind:
+            self.kind = kind
+            self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        s = self.size
+        c = s / 2.0
+        if self.kind in ("ok", "on"):
+            color = FG_OK
+            # круг + галочка
+            r = s * 0.40
+            self.create_oval(c - r, c - r, c + r, c + r, outline=color, width=2)
+            self.create_line(c - r * 0.45, c + r * 0.05, c - r * 0.12, c + r * 0.38,
+                             fill=color, width=2.5, capstyle=tk.ROUND)
+            self.create_line(c - r * 0.12, c + r * 0.38, c + r * 0.5, c - r * 0.35,
+                             fill=color, width=2.5, capstyle=tk.ROUND)
+        elif self.kind == "warn":
+            color = FG_WARN
+            p = s * 0.40
+            pts = (c, c - p, c - p * 0.95, c + p * 0.7, c + p * 0.95, c + p * 0.7)
+            self.create_polygon(pts, outline=color, fill="", width=2)
+            self.create_line(c, c - p * 0.35, c, c + p * 0.25, fill=color, width=2.2)
+            self.create_oval(c - 1.6, c + p * 0.42, c + 1.6, c + p * 0.42 + 3.2,
+                             fill=color, outline=color)
+        elif self.kind == "err":
+            color = FG_ERR
+            r = s * 0.40
+            self.create_oval(c - r, c - r, c + r, c + r, outline=color, width=2)
+            o = r * 0.42
+            self.create_line(c - o, c - o, c + o, c + o, fill=color, width=2.5, capstyle=tk.ROUND)
+            self.create_line(c - o, c + o, c + o, c - o, fill=color, width=2.5, capstyle=tk.ROUND)
+        else:  # "off"
+            color = FG_DIM
+            r = s * 0.40
+            self.create_oval(c - r, c - r, c + r, c + r, outline=color, width=2)
+
+
+class StatusCard(tk.Frame):
+    """Карточка-статус: пиктограмма + заголовок + краткое значение."""
+
+    def __init__(self, parent, title, on_click=None, actions=None, **kw):
+        super().__init__(parent, bg=CARD, **kw)
+        self.title = title
+        self.on_click = on_click
+        self.icon = PicIcon(self, "off", size=36, bg=CARD)
+        self.icon.grid(row=0, column=0, rowspan=2, padx=(12, 8), pady=10)
+        self.lbl_title = tk.Label(self, text=title, bg=CARD, fg=FG_DIM,
+                                  font=("Sans", 9), anchor="w")
+        self.lbl_title.grid(row=0, column=1, sticky="sw", padx=(0, 10), pady=(9, 0))
+        self.lbl_val = tk.Label(self, text="…", bg=CARD, fg=FG,
+                                font=("Sans", 12, "bold"), anchor="w")
+        self.lbl_val.grid(row=1, column=1, sticky="nw", padx=(0, 10), pady=(0, 9))
+        self.lbl_detail = tk.Label(self, text="", bg=CARD, fg=FG_DIM,
+                                   font=("Sans", 8), anchor="w", justify="left")
+        self.lbl_detail.grid(row=2, column=0, columnspan=2, sticky="ew",
+                             padx=12, pady=(0, 8))
+        self._actions_frame = None
+        self._action_btns = []
+        if actions:
+            self._actions_frame = tk.Frame(self, bg=CARD)
+            self._actions_frame.grid(row=3, column=0, columnspan=2, sticky="ew",
+                                      padx=12, pady=(0, 10))
+            for i, spec in enumerate(actions):
+                text, cb = spec[0], spec[1]
+                btn = FlatButton(self._actions_frame, text, cb, accent=(i == 0))
+                btn.pack(side=tk.LEFT, padx=(0 if i == 0 else 4, 4))
+                self._action_btns.append(btn)
+        self.columnconfigure(1, weight=1)
+        self.bind("<Button-1>", self._click)
+        for w in (self.icon, self.lbl_title, self.lbl_val, self.lbl_detail):
+            w.bind("<Button-1>", self._click)
+
+    def _click(self, _e):
+        if self.on_click:
+            self.on_click()
+
+    def set(self, kind, value, detail=""):
+        self.icon.set_kind(kind)
+        self.lbl_val.configure(text=str(value))
+        color = {"ok": FG_OK, "on": FG_OK, "warn": FG_WARN,
+                 "err": FG_ERR, "off": FG_DIM}.get(kind, FG)
+        self.lbl_val.configure(fg=color if kind in ("ok", "on", "warn", "err") else FG)
+        self.lbl_detail.configure(text=detail)
+        if self._actions_frame:
+            if kind in ("warn", "err"):
+                self._actions_frame.grid()
+            else:
+                self._actions_frame.grid_remove()
+
+
+class FlatButton(tk.Button):
+    """Плоская монохромная кнопка."""
+
+    def __init__(self, parent, text, command=None, accent=False, **kw):
+        bg = "#e2e8f0" if accent else CARD_HOVER
+        fg = "#0f172a" if accent else FG
+        super().__init__(parent, text=text, command=command, bg=bg, fg=fg,
+                         activebackground="#cbd5e1" if accent else "#334155",
+                         activeforeground=fg, relief=tk.FLAT, bd=0,
+                         padx=14, pady=8, font=("Sans", 10, "bold" if accent else "normal"),
+                         cursor="hand2", highlightthickness=0, **kw)
+        self._accent = accent
+
+    def set_text(self, text):
+        self.configure(text=text)
+
+
+class InstallWindow(tk.Toplevel):
+    """Окно автоустановщика компонентов: пароль sudo, журнал, прогресс.
+
+    Пароль передаётся только в stdin `sudo -S` (через SUDO_ASKPASS-скрипт во
+    временном каталоге с правами 0700) и нигде не логируется.
+    """
+
+    def __init__(self, parent, missing, on_done=None):
+        super().__init__(parent)
+        self.title("Soundcheck — установка компонентов")
+        self.geometry("640x460")
+        self.configure(bg=BG)
+        self.minsize(560, 400)
+        self.transient(parent)
+        self.grab_set()
+        self.on_done = on_done
+        self.missing = missing
+        self.q = queue.Queue()
+        self.proc = None
+        self.askpass_dir = None
+        self._build()
+        self.after(80, self._poll_queue)
+
+    def _build(self):
+        tk.Label(self, text="Недостающие компоненты", bg=BG, fg=FG,
+                 font=("Sans", 13, "bold")).pack(anchor="w", padx=16, pady=(14, 2))
+        names = ", ".join(c["title"] for c in self.missing) or "—"
+        tk.Label(self, text=names, bg=BG, fg=FG_DIM, font=("Sans", 9),
+                 wraplength=590, justify="left").pack(anchor="w", padx=16, pady=(0, 10))
+
+        # строка пароля
+        pw_frame = tk.Frame(self, bg=BG)
+        pw_frame.pack(fill=tk.X, padx=16, pady=(0, 8))
+        tk.Label(pw_frame, text="Пароль sudo:", bg=BG, fg=FG,
+                 font=("Sans", 10)).pack(side=tk.LEFT)
+        self.pw_var = tk.StringVar()
+        self.ent_pw = tk.Entry(pw_frame, textvariable=self.pw_var, show="•",
+                               bg=CARD, fg=FG, insertbackground=FG,
+                               relief=tk.FLAT, font=("Sans", 10))
+        self.ent_pw.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8, ipady=4)
+        tk.Label(pw_frame, text="(нужен, если нет прав root)", bg=BG,
+                 fg=FG_DIM, font=("Sans", 8)).pack(side=tk.LEFT)
+        self.ent_pw.bind("<Return>", lambda _e: self.start())
+
+        self.lbl_status = tk.Label(self, text="Готово к установке", bg=BG, fg=FG_DIM,
+                                   font=("Sans", 9), anchor="w")
+        self.lbl_status.pack(fill=tk.X, padx=16)
+
+        self.prog = ttk.Progressbar(self, mode="indeterminate")
+        self.prog.pack(fill=tk.X, padx=16, pady=(4, 8))
+
+        self.txt = tk.Text(self, height=12, bg="#0b1220", fg=FG, insertbackground=FG,
+                           font=("Monospace", 9), relief=tk.FLAT, padx=8, pady=6,
+                           state=tk.DISABLED, wrap=tk.WORD)
+        self.txt.pack(fill=tk.BOTH, expand=True, padx=16)
+
+        btns = tk.Frame(self, bg=BG)
+        btns.pack(fill=tk.X, padx=16, pady=12)
+        self.btn_start = FlatButton(btns, "Установить", self.start, accent=True)
+        self.btn_start.pack(side=tk.RIGHT)
+        self.btn_close = FlatButton(btns, "Закрыть", self._close)
+        self.btn_close.pack(side=tk.RIGHT, padx=(0, 8))
+
+    def log(self, msg):
+        self.txt.configure(state=tk.NORMAL)
+        self.txt.insert(tk.END, msg + "\n")
+        self.txt.see(tk.END)
+        self.txt.configure(state=tk.DISABLED)
+
+    def _make_askpass(self, password):
+        """Временный SUDO_ASKPASS-скрипт с паролем (каталог 0700, файл 0600)."""
+        import tempfile, stat
+        d = tempfile.mkdtemp(prefix="soundcheck_sudo_")
+        os.chmod(d, 0o700)
+        p = os.path.join(d, "askpass.sh")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nprintf '%s\\n' \"$SOUNDCHECK_SUDO_PW\"\n")
+        os.chmod(p, 0o700)
+        self.askpass_dir = d
+        return p
+
+    def _cleanup_askpass(self):
+        if self.askpass_dir and os.path.isdir(self.askpass_dir):
+            shutil.rmtree(self.askpass_dir, ignore_errors=True)
+        self.askpass_dir = None
+
+    def start(self):
+        if self.proc is not None:
+            return
+        password = self.pw_var.get()
+        self.ent_pw.configure(state=tk.DISABLED)
+        self.btn_start.configure(state=tk.DISABLED)
+        self.prog.start(12)
+        self.lbl_status.configure(text="Проверка ссылок и установка…")
+        self.log("=== Установка компонентов ===")
+        env = os.environ.copy()
+        if password and os.geteuid() != 0:
+            if sc.has_tool("sudo"):
+                ap = self._make_askpass(password)
+                env["SUDO_ASKPASS"] = ap
+                env["SOUNDCHECK_SUDO_PW"] = password
+                # sudo -A использует SUDO_ASKPASS; -S не нужен
+            elif sc.has_tool("pkexec"):
+                self.log("Внимание: pkexec покажет системный диалог (пароль не принимается).")
+        self.pw_var.set("")
+
+        def worker():
+            try:
+                res = self._run_install(env)
+                self.q.put(("done", res))
+            except Exception as e:
+                self.q.put(("error", str(e)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _run_install(self, env):
+        """Установка: пакеты через sudo -A (пароль уже в askpass), а шумодав —
+        через install_components(). Всё с выводом в журнал."""
+        def prog(msg, kind="info"):
+            self.q.put(("log", msg))
+
+        missing = self.missing
+        # 1) Пакеты дистрибутива
+        pkg_names = []
+        for c in missing:
+            pkg = c.get("pkg")
+            if isinstance(pkg, str):
+                if c["id"] == "denoise":
+                    continue
+                pkg_names.append(pkg)
+            elif isinstance(pkg, list):
+                pkg_names.extend(pkg)
+        if pkg_names:
+            cmd = sc.distro_pkg_cmd(pkg_names)
+            if cmd:
+                if sc.has_tool("apt-get"):
+                    self.q.put(("log", "Обновление списков пакетов (apt-get update)…"))
+                    subprocess.run(["sudo", "-A", "apt-get", "update"],
+                                   env=env, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+                self.q.put(("log", "Установка: " + " ".join(pkg_names)))
+                full = ["sudo", "-A", *cmd] if sc.has_tool("sudo") and os.geteuid() != 0 else cmd
+                pr = subprocess.Popen(full, shell=False, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True,
+                                      bufsize=1, env=env)
+                self.proc = pr
+                for line in pr.stdout:
+                    line = line.rstrip()
+                    if line:
+                        self.q.put(("log", line))
+                pr.wait()
+                self.proc = None
+                self.q.put(("log", "Пакеты: код возврата %s" % pr.returncode))
+        # 2) Шумодав: пакеты/RNNoise с проверкой SHA-256
+        plugins = sc.find_ladspa_plugins()
+        if not (plugins["deepfilter"] or plugins["rnnoise"]):
+            self.q.put(("log", "Шумодав: проверка ссылок на ресурсы…"))
+            for r in sc.check_resource_urls():
+                self.q.put(("log", ("OK: " if r["ok"] else "НЕДОСТУПНО: ")
+                            + r["name"] + (" " + str(r.get("error") or "") if not r["ok"] else "")))
+            ok = sc.download_rnnoise_user_ladspa(progress=lambda m: self.q.put(("log", m)))
+            self.q.put(("log", "RNNoise: " + ("установлен" if ok else "не установлен")))
+        after = sc.components_missing()
+        self.q.put(("log", "=== Готово: осталось неустановлено: %d ===" % len(after)))
+        return {"missing_after": [c["id"] for c in after]}
+
+    def _poll_queue(self):
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                if kind == "log":
+                    self.log(payload)
+                elif kind == "done":
+                    self.prog.stop()
+                    self.btn_start.configure(state=tk.NORMAL)
+                    self.ent_pw.configure(state=tk.NORMAL)
+                    self._cleanup_askpass()
+                    left = payload.get("missing_after") or []
+                    if left:
+                        self.lbl_status.configure(text="Установлено частично: осталось %s" % ", ".join(left))
+                    else:
+                        self.lbl_status.configure(text="Все компоненты установлены")
+                    if self.on_done:
+                        self.on_done()
+                elif kind == "error":
+                    self.prog.stop()
+                    self.btn_start.configure(state=tk.NORMAL)
+                    self._cleanup_askpass()
+                    self.log("ОШИБКА: " + payload)
+        except queue.Empty:
+            pass
+        if self.winfo_exists():
+            self.after(100, self._poll_queue)
+
+    def _close(self):
+        try:
+            self._cleanup_askpass()
+        except Exception:
+            pass
+        self.destroy()
+
 
 class SoundcheckGUI(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Soundcheck — диагностика и настройка звука Linux")
-        self.geometry("920x640")
-        self.minsize(780, 540)
-
-        style = ttk.Style(self)
-        if "clam" in style.theme_names():
-            style.theme_use("clam")
-        style.configure("Treeview", rowheight=26, font=("Sans", 10))
-        style.configure("Treeview.Heading", font=("Sans", 10, "bold"), padding=(6, 4))
-        style.configure("TButton", padding=(10, 5), font=("Sans", 10))
-        style.configure("TLabelframe.Label", font=("Sans", 10, "bold"))
+        self.title("Soundcheck")
+        self.geometry("880x700")
+        self.minsize(760, 600)
+        self.configure(bg=BG)
 
         self.vu_running = False
         self.vu_proc = None
+        self._vu_gen = 0
+        self._denoise_proc = None
 
+        self._build_style()
         self._build_ui()
         self.refresh_dashboard()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
+    def _build_style(self):
+        style = ttk.Style(self)
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+        style.configure("Horizontal.TProgressbar", troughcolor=CARD,
+                        background=FG, bordercolor=BORDER, lightcolor=FG, darkcolor=FG)
+        # списки входа/выхода — зелёный фон, без кнопок «Выбрать»:
+        # первый клик раскрывает список, второй по устройству применяет выбор
+        style.configure("Device.TCombobox",
+                        fieldbackground=FG_OK, foreground=BG,
+                        background=FG_OK, arrowcolor=BG)
+        style.map("Device.TCombobox",
+                  fieldbackground=[("readonly", FG_OK)],
+                  foreground=[("readonly", BG)],
+                  selectbackground=[("readonly", FG_OK)],
+                  selectforeground=[("readonly", BG)],
+                  background=[("readonly", FG_OK), ("active", FG_OK)])
+        self.option_add("*TCombobox*Listbox.background", FG_OK)
+        self.option_add("*TCombobox*Listbox.foreground", BG)
+        self.option_add("*TCombobox*Listbox.selectBackground", BG)
+        self.option_add("*TCombobox*Listbox.selectForeground", FG_OK)
+
+    # --- заголовок ---------------------------------------------------------
     def _build_ui(self):
-        top = ttk.Frame(self, padding=10)
-        top.pack(fill=tk.X)
+        head = tk.Frame(self, bg=BG)
+        head.pack(fill=tk.X, padx=18, pady=(14, 6))
+        tk.Label(head, text="Soundcheck", bg=BG, fg=FG,
+                 font=("Sans", 18, "bold")).pack(side=tk.LEFT)
+        self.lbl_sub = tk.Label(head, text="", bg=BG, fg=FG_DIM, font=("Sans", 9))
+        self.lbl_sub.pack(side=tk.LEFT, padx=(12, 0), pady=(6, 0))
+        FlatButton(head, "⟳", self.refresh_dashboard, accent=False).pack(side=tk.RIGHT)
 
-        self.lbl_summary = ttk.Label(
-            top, text="Загрузка диагностики...", font=("Sans", 11, "bold")
-        )
-        self.lbl_summary.pack(side=tk.LEFT)
+        # --- ряд карточек статуса ---
+        grid = tk.Frame(self, bg=BG)
+        grid.pack(fill=tk.X, padx=12, pady=(4, 4))
+        for c in range(3):
+            grid.columnconfigure(c, weight=1, uniform="card")
 
-        ttk.Button(top, text="Обновить", command=self.refresh_dashboard).pack(side=tk.RIGHT)
+        self.card_audio = StatusCard(grid, "Звук (PipeWire/ALSA)",
+                                     on_click=self.on_audio_details,
+                                     actions=[("Исправить", self.on_fix_audio),
+                                              ("Очистить конфиги", self.on_clean_user_configs),
+                                              ("Убрать предупреждение", self.on_dismiss_audio_warning)])
+        self.card_audio.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
+        self.card_denoise = StatusCard(grid, "Шумодав (Clean Mic)", on_click=self.on_toggle_denoise)
+        self.card_denoise.grid(row=0, column=1, sticky="nsew", padx=6, pady=6)
+        self.card_autoboost = StatusCard(grid, "Автоуровень (EasyEffects)", on_click=self.on_toggle_autoboost)
+        self.card_autoboost.grid(row=0, column=2, sticky="nsew", padx=6, pady=6)
 
-        tree_wrap = ttk.Frame(self)
-        tree_wrap.pack(fill=tk.X, padx=10, pady=(0, 8))
+        self.card_buffer = StatusCard(grid, "Буфер / частота", on_click=self.on_pick_profile)
+        self.card_buffer.grid(row=1, column=0, sticky="nsew", padx=6, pady=6)
+        self.card_components = StatusCard(grid, "Компоненты", on_click=self.on_install_components)
+        self.card_components.grid(row=1, column=1, sticky="nsew", padx=6, pady=6)
+        self.card_bridge = StatusCard(grid, "HTTP-мост браузера", on_click=self.on_bridge_http)
+        self.card_bridge.grid(row=1, column=2, sticky="nsew", padx=6, pady=6)
 
-        cols = ("num", "stage", "status", "details")
-        self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", height=8)
-        self.tree.heading("num", text="№")
-        self.tree.heading("stage", text="Этап")
-        self.tree.heading("status", text="Статус")
-        self.tree.heading("details", text="Детали (двойной клик — раскрыть)")
-        self.tree.column("num", width=45, minwidth=45, stretch=False, anchor=tk.CENTER)
-        self.tree.column("stage", width=145, minwidth=130, stretch=False)
-        self.tree.column("status", width=110, minwidth=95, stretch=False, anchor=tk.CENTER)
-        self.tree.column("details", width=950, minwidth=500, stretch=True)
+        # --- строка кнопок: 3 равные части ---
+        ctrl = tk.Frame(self, bg=BG)
+        ctrl.pack(fill=tk.X, padx=14, pady=(8, 4))
+        for c in range(3):
+            ctrl.columnconfigure(c, weight=1, uniform="ctrl")
+        self.btn_report = FlatButton(ctrl, "Отчёт", self.on_export_report)
+        self.btn_report.grid(row=0, column=0, sticky="ew", padx=4)
+        self.btn_vu = FlatButton(ctrl, "▶ VU-метр", self.on_toggle_vu)
+        self.btn_vu.grid(row=0, column=1, sticky="ew", padx=4)
+        self.btn_install = FlatButton(ctrl, "Установить компоненты", self.on_install_components)
+        self.btn_install.grid(row=0, column=2, sticky="ew", padx=4)
 
-        self.tree.tag_configure("ok", background="#eaf7ee", foreground="#14532d")
-        self.tree.tag_configure("warn", background="#fef9c3", foreground="#713f12")
-        self.tree.tag_configure("err", background="#fee2e2", foreground="#7f1d1d")
-        self.tree.tag_configure("neutral", background="#f8fafc", foreground="#1e293b")
+        # --- микрофон: рамка с надписью поверх линии + шкала ---
+        vu, _vubody = self._section_block(self, "Микрофон")
+        vubar = tk.Frame(_vubody, bg=BG)
+        vubar.pack(fill=tk.X)
+        self.vu_canvas = tk.Canvas(vubar, height=18, bg=CARD, highlightthickness=0)
+        self.vu_canvas.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8)
+        self.vu_canvas.bind("<Configure>", lambda _e: self._draw_vu(self.vu_pct))
+        self.lbl_vu_pct = tk.Label(vubar, text="0%", bg=BG, fg=FG_DIM,
+                                   font=("Sans", 9), width=6, anchor="e")
+        self.lbl_vu_pct.pack(side=tk.RIGHT)
+        self.vu_pct = 0.0
 
-        hsb = ttk.Scrollbar(tree_wrap, orient=tk.HORIZONTAL, command=self.tree.xview)
-        self.tree.configure(xscrollcommand=hsb.set)
-        self.tree.pack(fill=tk.X)
-        hsb.pack(fill=tk.X)
-        self.tree.bind("<Double-1>", self._on_row_double_click)
+        # --- кнопка запуска sweep-теста: на всю ширину сразу под шкалой ---
+        self.btn_sweep = FlatButton(_vubody, "Sweep-тест микрофона", self.on_sweep_test)
+        self.btn_sweep.pack(fill=tk.X, pady=(6, 0))
 
-        ctrl_frame = ttk.LabelFrame(self, text="Управление и быстрые действия", padding=10)
-        ctrl_frame.pack(fill=tk.X, padx=10, pady=4)
+        # --- профили: в том же стиле ---
+        prof, prow = self._section_block(self, "Профили")
+        self.profile_btns = {}
+        self.profile_var = tk.StringVar()
+        for i, (name, _q, _desc, _minc) in enumerate(sc.PROFILES):
+            if not sc.profile_available(_minc):
+                continue
+            btn = FlatButton(prow, name, lambda n=name: self.on_apply_profile(n))
+            btn.pack(side=tk.LEFT, padx=3, fill=tk.X, expand=True)
+            self.profile_btns[name] = btn
 
-        row0 = ttk.Frame(ctrl_frame)
-        row0.pack(fill=tk.X, pady=3)
-        ttk.Label(row0, text="Звуковая карта (выход):", width=22).pack(side=tk.LEFT)
+        # --- вход и выход: 2 блока-рамки в одном стиле (на одной строке) ---
+        io = tk.Frame(self, bg=BG)
+        io.pack(fill=tk.X, padx=18, pady=(8, 2))
+        io.columnconfigure(0, weight=1, uniform="io")
+        io.columnconfigure(1, weight=1, uniform="io")
+        mic_blk, mic_row = self._section_block(io, "Вход")
+        mic_blk.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        self.mic_var = tk.StringVar()
+        self.mic_map = {}
+        self.cmb_mic = self._device_choice(mic_row, self.mic_var, self.on_select_mic)
+        self._vu_source = None
+
+        sink_blk, sink_row = self._section_block(io, "Выход")
+        sink_blk.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
         self.sink_var = tk.StringVar()
         self.sink_map = {}
-        self.cmb_sink = ttk.Combobox(
-            row0, textvariable=self.sink_var, state="readonly", width=46
-        )
-        self.cmb_sink.pack(side=tk.LEFT, padx=5)
-        ttk.Button(row0, text="Выбрать карту", command=self.on_select_sink).pack(side=tk.LEFT, padx=5)
+        self.cmb_sink = self._device_choice(sink_row, self.sink_var, self.on_select_sink)
 
-        row1 = ttk.Frame(ctrl_frame)
-        row1.pack(fill=tk.X, pady=3)
-        ttk.Label(row1, text="Профиль задержки:", width=22).pack(side=tk.LEFT)
-        self.profile_var = tk.StringVar()
-        avail = [p[0] for p in sc.PROFILES if sc.profile_available(p[3])]
-        self.cmb_profile = ttk.Combobox(
-            row1, textvariable=self.profile_var, values=avail, state="readonly", width=22
-        )
-        self.cmb_profile.pack(side=tk.LEFT, padx=5)
-        ttk.Button(row1, text="Применить профиль", command=self.on_apply_profile).pack(side=tk.LEFT, padx=5)
+        # --- журнал ---
+        logf, logbody = self._section_block(self, "Журнал", fill="both", expand=True)
+        self.txt_log = tk.Text(logbody, height=8, bg="#0b1220", fg=FG, insertbackground=FG,
+                               font=("Monospace", 9), relief=tk.FLAT,
+                               padx=8, pady=6, wrap=tk.WORD, state=tk.DISABLED)
+        self.txt_log.pack(fill=tk.BOTH, expand=True)
 
-        row2 = ttk.Frame(ctrl_frame)
-        row2.pack(fill=tk.X, pady=6)
-        self.btn_denoise = ttk.Button(row2, text="Шумодав: Вкл/Выкл", command=self.on_toggle_denoise)
-        self.btn_denoise.pack(side=tk.LEFT, padx=(0, 6))
+    def _device_choice(self, parent, var, on_pick):
+        """Зелёный readonly-список устройств без кнопки «Выбрать».
 
-        ttk.Button(row2, text="Сброс ALSA Boost", command=self.on_reset_boost).pack(side=tk.LEFT, padx=6)
-        ttk.Button(row2, text="Сброс конфигов (--reset)", command=self.on_force_reset).pack(side=tk.LEFT, padx=6)
-        ttk.Button(row2, text="Откат из списка…", command=self.on_rollback_dialog).pack(side=tk.LEFT, padx=6)
+        Первый клик раскрывает список, второй клик по устройству выбирает его
+        и сразу применяет через on_pick().
+        """
+        cb = ttk.Combobox(parent, textvariable=var, state="readonly",
+                          width=28, style="Device.TCombobox")
+        cb.pack(fill=tk.X, expand=True)
+        cb.bind("<<ComboboxSelected>>", lambda _e: on_pick())
+        return cb
 
-        row3 = ttk.Frame(ctrl_frame)
-        row3.pack(fill=tk.X, pady=3)
-        self.btn_vu = ttk.Button(row3, text="Запустить VU-метр", command=self.on_toggle_vu)
-        self.btn_vu.pack(side=tk.LEFT, padx=(0, 6))
+    def _section_title(self, parent, text):
+        """Заголовок раздела: надпись по центру поверх верхней линии рамки."""
+        lbl = tk.Label(parent, text=text, bg=BG, fg=FG_DIM, font=("Sans", 9))
+        lbl.pack(fill=tk.X)
+        return lbl
 
-        ttk.Button(row3, text="Sweep-тест (в терминале)", command=self.on_run_sweep_term).pack(side=tk.LEFT, padx=6)
-        ttk.Button(row3, text="Сохранить отчёт (--report)", command=self.on_export_report).pack(side=tk.LEFT, padx=6)
+    def _section_block(self, parent, text, fill="x", expand=False):
+        """Прямоугольная рамка с подписью, разрывающей верхнюю линию по центру.
 
-        vu_frame = ttk.Frame(self, padding=(10, 4))
-        vu_frame.pack(fill=tk.X)
-        ttk.Label(vu_frame, text="Пик микрофона:").pack(side=tk.LEFT)
-        self.vu_bar = ttk.Progressbar(vu_frame, maximum=100, mode="determinate")
-        self.vu_bar.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8)
-        self.lbl_vu_pct = ttk.Label(vu_frame, text="0.0%", width=8)
-        self.lbl_vu_pct.pack(side=tk.RIGHT)
+        Рамка начинается на половине высоты подписи, поэтому текст ложится
+        ровно на верхнюю линию (по её середине), а его фон BG затирает линию.
+        Возвращает (контейнер, тело).
+        """
+        wrap = tk.Frame(parent, bg=BG)
+        if parent is self:
+            wrap.pack(fill=fill, expand=expand, padx=18, pady=(10, 2))
+        box = tk.Frame(wrap, bg=BG, highlightthickness=1,
+                       highlightbackground=BORDER, highlightcolor=BORDER)
+        body = tk.Frame(box, bg=BG)
+        lbl = tk.Label(wrap, text=text, bg=BG, fg=FG_DIM,
+                       font=("Sans", 9), padx=6)
+        lbl.update_idletasks()
+        h = lbl.winfo_reqheight()
+        half = max(1, h // 2)
+        body.pack(fill=tk.BOTH, expand=True, padx=8, pady=(h - half + 2, 8))
+        box.pack(fill=tk.BOTH, expand=True, pady=(half, 0))
+        lbl.place(relx=0.5, y=0, anchor="n")
+        lbl.lift()
+        return wrap, body
 
-        log_frame = ttk.LabelFrame(self, text="Журнал операций", padding=6)
-        log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(4, 10))
-        log_scroll = ttk.Scrollbar(log_frame, orient=tk.VERTICAL)
-        self.txt_log = tk.Text(
-            log_frame, height=7, state=tk.DISABLED, wrap=tk.WORD,
-            font=("Monospace", 9), bg="#1e293b", fg="#f1f5f9",
-            padx=8, pady=6, relief=tk.FLAT, yscrollcommand=log_scroll.set
-        )
-        log_scroll.config(command=self.txt_log.yview)
-        log_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self.txt_log.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    def _section(self, parent, text, fill="x", expand=False):
+        """Рамка-раздел верхнего уровня (авто-упаковка во фрейм родителя)."""
+        box, body = self._section_block(parent, text, fill=fill, expand=expand)
+        return box, body
 
     def log(self, msg):
         self.txt_log.configure(state=tk.NORMAL)
@@ -175,10 +610,35 @@ class SoundcheckGUI(tk.Tk):
         self.txt_log.see(tk.END)
         self.txt_log.configure(state=tk.DISABLED)
 
+    # --- фоновые задачи ----------------------------------------------------
+    def _stop_vu(self, reset_ui=True):
+        """Останавливает VU-метр (перед другой операцией или по кнопке)."""
+        was_running = bool(self.vu_running or self.vu_proc)
+        self.vu_running = False
+        # новое поколение: старый поток-читатель больше не трогает UI
+        self._vu_gen = getattr(self, "_vu_gen", 0) + 1
+        proc = self.vu_proc
+        self.vu_proc = None
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        if was_running:
+            if reset_ui:
+                try:
+                    self.btn_vu.set_text("▶ VU-метр")
+                    self._update_vu_ui(0.0)
+                except Exception:
+                    pass
+        return was_running
+
     def run_bg(self, fn, done_msg=None):
-        saved_sink = self.sink_map.get(self.sink_var.get()) or (
-            sc.run_cmd(["pactl", "get-default-sink"]) if sc.has_tool("pactl") else ""
-        )
+        # любая фоновая операция (профиль, шумодав, установка, мост и т. п.)
+        # может перезапустить PipeWire/устроить устройство — VU-метр при этом
+        # замирает и остаётся «активным»; поэтому сначала безопасно его гасим
+        self._stop_vu()
+        saved_sink = self.sink_map.get(self.sink_var.get()) or ""
         def worker():
             try:
                 fn()
@@ -187,10 +647,157 @@ class SoundcheckGUI(tk.Tk):
                 if done_msg:
                     self.after(0, lambda: self.log(done_msg))
             except Exception as e:
-                self.after(0, lambda: messagebox.showerror("Ошибка", str(e)))
+                self.after(0, lambda: self.log("Ошибка: " + str(e)))
             finally:
                 self.after(0, self.refresh_dashboard)
         threading.Thread(target=worker, daemon=True).start()
+
+    # --- коннект статусов (те же функции, что у TUI) -----------------------
+    def refresh_dashboard(self):
+        # одновременно читаем всё, что нужно для карточек
+        try:
+            hw = sc.check_hardware()
+            alsa = sc.check_alsa()
+            pw = sc.check_pipewire()
+            rate, quantum = sc.get_pw_settings()
+            latency = quantum / rate * 1000
+            rate_native, _ = sc.rate_is_native(rate)
+            profile = sc.load_current_profile()
+            denoise_on = sc.is_denoise_enabled()
+        except Exception as e:
+            self.log("Ошибка чтения статуса: %s" % e)
+            return
+
+        # 1) Звук
+        worst = "ok"
+        for st in (hw[0], alsa[0], pw[0]):
+            if st == "WARN" and worst == "ok":
+                worst = "warn"
+            if st not in ("OK", "WARN"):
+                worst = "err"
+        self._audio_snapshot = {"hardware": hw, "alsa": alsa, "pipewire": pw}
+        audio_detail = "PipeWire %s · ALSA %s" % (pw[0], alsa[0])
+        if worst != "ok":
+            audio_detail += " · клик — причины"
+        self.card_audio.set("ok" if worst == "ok" else worst,
+                            "OK" if worst == "ok" else ("Внимание" if worst == "warn" else "Ошибка"),
+                            audio_detail)
+
+        # 2) Шумодав
+        if denoise_on:
+            lbl = sc.get_denoise_status_label()
+            clean = re.sub(r"\[/?[a-zA-Z0-9 _=]+\]", "", lbl)
+            if "DeepFilterNet" in clean:
+                name = "DeepFilterNet"
+            elif "RNNoise" in clean:
+                name = "RNNoise"
+            else:
+                name = "Builtin EQ"
+            self.card_denoise.set("ok", "Включён", "Clean Mic · %s · клик — выключить" % name)
+        else:
+            has_plug = bool(sc.find_ladspa_plugins()["deepfilter"] or sc.find_ladspa_plugins()["rnnoise"])
+            self.card_denoise.set("off", "Выключен",
+                                  "плагин найден · клик — включить" if has_plug
+                                  else "плагин не установлен · клик — включить")
+
+        # 3) Автоуровень
+        st_ee = sc.autoboost_status()
+        ee = st_ee.get("easyeffects_status") or {}
+        if st_ee.get("enabled"):
+            active = bool(ee.get("running") and ee.get("loaded") and ee.get("bypass") == "2")
+            self.card_autoboost.set("ok" if active else "warn",
+                                    "Включён" if active else "Включён (неактивен)",
+                                    "Autogain %.0f dB · лимитер %.0f dB" % (
+                                        st_ee["easyeffects"]["autogain_target"],
+                                        st_ee["easyeffects"]["limiter_threshold"]))
+        else:
+            self.card_autoboost.set("off", "Выключен",
+                                    "Autogain %.0f dB · клик — включить" %
+                                    st_ee["easyeffects"]["autogain_target"])
+
+        # 4) Буфер
+        self.card_buffer.set("ok" if rate_native else "warn",
+                              "%d Гц · %.1f мс" % (rate, latency),
+                              "quantum %d · %s" % (
+                                  quantum, "аппаратная частота" if rate_native
+                                  else "ресемплинг CPU"))
+        if profile:
+            self.profile_var.set(profile)
+
+        # 5) Компоненты
+        miss = sc.components_missing()
+        if not miss:
+            self.card_components.set("ok", "Всё установлено", "клик — проверить ещё раз")
+        else:
+            names = ", ".join(c["title"].split(" (")[0] for c in miss)
+            self.card_components.set("warn", "Не хватает: %d" % len(miss),
+                                     names + " — клик — установить")
+
+        # 6) HTTP-мост
+        info_http = sc.bridge_http_status()
+        if info_http["listening"]:
+            self.card_bridge.set("ok", "Работает", info_http.get("url") or "")
+        else:
+            self.card_bridge.set("off", "Не запущен", "клик — активировать")
+
+        self.lbl_sub.configure(
+            text="CPU: %s · бэкапов: %d" % (sc.get_cpu_category(), len(sc.list_backups())))
+        self._refresh_sinks()
+        self._refresh_sources()
+
+    def _refresh_sources(self):
+        """Список микрофонов из PipeWire/PulseAudio для VU-теста."""
+        self.mic_map.clear()
+        if not sc.has_tool("pactl"):
+            self.cmb_mic["values"] = []
+            return
+        default_src = sc.run_cmd(["pactl", "get-default-source"])
+        out = sc.run_cmd(["pactl", "list", "sources"])
+        labels = []
+        default_label = None
+        for block in out.split("Source #")[1:]:
+            m_name = re.search(r"^\s*Name:\s*(.+)$", block, re.M)
+            m_desc = re.search(r"^\s*Description:\s*(.+)$", block, re.M)
+            if not m_name:
+                continue
+            s_name = m_name.group(1).strip()
+            s_desc = m_desc.group(1).strip() if m_desc else s_name
+            # мониторы и виртуальные источники EasyEffects (шумодав) — не
+            # микрофоны, пропускаем: они не открываются для записи и ломают VU
+            if s_name.endswith(".monitor") or s_name.startswith("easyeffects"):
+                continue
+            label = "%s [%s]" % (s_desc, s_name.split(".")[-1])
+            self.mic_map[label] = s_name
+            labels.append(label)
+            if s_name == default_src:
+                default_label = label
+        self.cmb_mic["values"] = labels
+        if labels:
+            # сохраняем ранее выбранный микрофон, если он ещё есть; иначе —
+            # устройство по умолчанию, затем первый в списке
+            prev = self.mic_map.get(self.mic_var.get())
+            if prev:
+                self._vu_source = prev
+            elif default_label:
+                self.mic_var.set(default_label)
+                self._vu_source = self.mic_map[default_label]
+            else:
+                self.mic_var.set(labels[0])
+                self._vu_source = self.mic_map[labels[0]]
+        else:
+            self.mic_var.set("")
+            self._vu_source = None
+
+    def on_select_mic(self):
+        name = self.mic_map.get(self.mic_var.get())
+        if not name:
+            return
+        if self.vu_running and name != self._vu_source:
+            self._stop_vu()
+            self.log("VU-метр остановлен (смена микрофона).")
+        self._vu_source = name
+        self.log("Микрофон для VU-теста: %s" % name)
+
     def _refresh_sinks(self):
         self.sink_map.clear()
         if not sc.has_tool("pactl"):
@@ -207,7 +814,7 @@ class SoundcheckGUI(tk.Tk):
                 continue
             s_name = m_name.group(1).strip()
             s_desc = m_desc.group(1).strip() if m_desc else s_name
-            label = f"{s_desc} [{s_name.split('.')[-1]}]"
+            label = "%s [%s]" % (s_desc, s_name.split(".")[-1])
             self.sink_map[label] = s_name
             labels.append(label)
             if s_name == default_sink:
@@ -218,264 +825,655 @@ class SoundcheckGUI(tk.Tk):
         elif labels:
             self.sink_var.set(labels[0])
 
+    # --- действия ----------------------------------------------------------
+    def on_toggle_denoise(self):
+        def task():
+            plugins = sc.find_ladspa_plugins()
+            if not sc.is_denoise_enabled() and not (plugins["deepfilter"] or plugins["rnnoise"]):
+                self.after(0, self.on_install_components_after_denoise)
+                return
+            sc.toggle_denoise()
+        self.log("Переключение шумодава (Clean Mic)…")
+        self.run_bg(task, "Шумодав переключён.")
+
+    def on_install_components_after_denoise(self):
+        miss = sc.components_missing()
+        if miss:
+            self.on_install_components()
+        else:
+            self.run_bg(sc.toggle_denoise, "Шумодав включён.")
+
+    def on_toggle_autoboost(self):
+        self.log("Переключение автоуровня (EasyEffects)…")
+        def task():
+            st = sc.autoboost_status()
+            new = sc.autoboost_toggle(not st.get("enabled"))
+            if new.get("enabled"):
+                self.after(0, lambda: self.log("Автоуровень включён."))
+            else:
+                self.after(0, lambda: self.log("Автоуровень выключен."))
+        self.run_bg(task)
+
+    def on_install_components(self):
+        miss = sc.components_missing()
+        if not miss:
+            messagebox.showinfo("Компоненты", "Все компоненты уже установлены.")
+            return
+        InstallWindow(self, miss, on_done=self.refresh_dashboard)
+
+    def on_pick_profile(self):
+        # клик по карточке «Буфер / частота»: переключение по циклу
+        avail = [p for p in sc.PROFILES if sc.profile_available(p[3])]
+        if not avail:
+            messagebox.showwarning("Профиль", "Нет доступных профилей для этого CPU.")
+            return
+        cur = sc.load_current_profile()
+        names = [p[0] for p in avail]
+        nxt = names[(names.index(cur) + 1) % len(names)] if cur in names else names[0]
+        self.on_apply_profile(nxt)
+
+    def on_apply_profile(self, name=None):
+        if name is None:
+            name = self.profile_var.get()
+        found = [p for p in sc.PROFILES if p[0] == name]
+        if not found:
+            return
+        _, quantum, _, _ = found[0]
+        self.profile_var.set(name)
+        for nm, btn in self.profile_btns.items():
+            btn.configure(bg="#e2e8f0" if nm == name else CARD_HOVER,
+                          fg="#0f172a" if nm == name else FG)
+
+        def task():
+            sc.apply_profile(name, quantum)
+        self.log("Применение профиля '%s' (quantum=%d)…" % (name, quantum))
+        self.run_bg(task, "Профиль применён: %s" % name)
+
     def on_select_sink(self):
-        label = self.sink_var.get()
-        sink_name = self.sink_map.get(label)
+        sink_name = self.sink_map.get(self.sink_var.get())
         if not sink_name:
-            messagebox.showwarning("Звуковая карта", "Выберите звуковую карту из списка.")
             return
         def task():
             rc, _, err = sc.run_cmd_full(["pactl", "set-default-sink", sink_name])
             if rc != 0:
-                self.after(0, lambda: messagebox.showerror("Ошибка", err or "Не удалось переключить карту"))
+                self.after(0, lambda: self.log("Ошибка выбора выхода: %s" % err))
                 return
-            sc._RATES_CACHE["ts"] = 0.0
-            rate, desc = sc.best_native_rate()
-            self.after(0, lambda: self.log(f"Активная карта: {label} (рекомендуемая частота: {rate} Гц — {desc})"))
+            self.after(0, lambda: self.log("Выход: %s" % sink_name))
         self.run_bg(task)
 
-    def _on_row_double_click(self, _event):
-        sel = self.tree.selection()
-        if not sel:
+    def on_audio_details(self):
+        """Клик по карточке «Звук (PipeWire/ALSA)»: причины в журнал."""
+        snap = getattr(self, "_audio_snapshot", None)
+        if not snap:
+            self.log("Звук (PipeWire/ALSA): данные ещё не собраны, обновите статус.")
             return
-        vals = self.tree.item(sel[0], "values")
-        if vals:
-            messagebox.showinfo(f"[{vals[0]}] {vals[1]} — {vals[2]}", str(vals[3]))
-
-    def refresh_dashboard(self):
-        for item in self.tree.get_children():
-            self.tree.delete(item)
-
-        hw = sc.check_hardware()
-        alsa = sc.check_alsa()
-        pw = sc.check_pipewire()
-        kde = sc.check_kde_levels()
-        cols = sc.collect_collisions()
-        rate, quantum = sc.get_pw_settings()
-        latency = quantum / rate * 1000
-        rate_native, _ = sc.rate_is_native(rate)
-        profile = sc.load_current_profile()
-        denoise_on = sc.is_denoise_enabled()
-
-        red = sum(1 for c in cols if c["level"] == "red")
-        yel = sum(1 for c in cols if c["level"] == "yellow")
-        col_status = "КОНФЛИКТ" if red else ("WARN" if yel else "OK")
-        col_det = f"красных: {red}, жёлтых: {yel}" if (red or yel) else "коллизий нет"
-
-        nat_str = "аппаратная" if rate_native else "ресемплинг CPU"
-        rows = [
-            ("1", "Аппаратура", hw[0], "; ".join(hw[1][:2])),
-            ("2", "ALSA", alsa[0], "; ".join(alsa[1][:2])),
-            ("3", "PipeWire/WP", pw[0], "; ".join(pw[1][:1])),
-            ("4", "KDE/Уровни", kde[0], "; ".join(kde[1][:1])),
-            ("5", "Коллизии", col_status, col_det),
-            ("6", "Буфер", "OK", f"quantum {quantum} @ {rate} Гц ({latency:.1f} мс, {nat_str})"),
-            ("7", "Профиль", "выбран" if profile else "не выбран", profile or "—"),
-            ("8", "Шумодав", "ВКЛ" if denoise_on else "ВЫКЛ", "Clean Mic активен" if denoise_on else "отключён"),
-        ]
-        for r in rows:
-            st_val = str(r[2])
-            if st_val in ("OK", "выбран", "ВКЛ"):
-                tag = "ok"
-            elif st_val == "WARN":
-                tag = "warn"
-            elif st_val == "КОНФЛИКТ":
-                tag = "err"
+        self.log("== Звук (PipeWire/ALSA): причины ==")
+        any_issue = False
+        for title, (status, info, issues) in (
+                ("Железо", snap["hardware"]),
+                ("ALSA", snap["alsa"]),
+                ("PipeWire", snap["pipewire"])):
+            if issues:
+                any_issue = True
+                self.log("%s [%s] — причины (%d):" % (title, status, len(issues)))
+                for it in issues:
+                    self.log("  • %s" % it)
             else:
-                tag = "neutral"
-            self.tree.insert("", tk.END, values=r, tags=(tag,))
+                self.log("%s [%s] — предупреждений нет" % (title, status))
+            seen = set()
+            for it in info or []:
+                key = str(it).strip()
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                self.log("  · %s" % key)
+        user_confs = sc.list_user_confs()
+        if user_confs:
+            self.log("Пользовательские конфиги (%d):" % len(user_confs))
+            for p in user_confs:
+                self.log("  · " + p)
+        else:
+            self.log("Пользовательских конфигов нет.")
+        if not any_issue:
+            self.log("Предупреждений нет — звук в порядке.")
 
-        self._refresh_sinks()
-        if profile:
-            self.profile_var.set(profile)
-        self.btn_denoise.configure(text="Шумодав: Выключить" if denoise_on else "Шумодав: Включить")
-        self.lbl_summary.configure(
-            text=f"CPU: {sc.get_cpu_category()} | Буфер: {quantum} @ {rate} Гц ({latency:.1f} мс) | Бэкапов: {len(sc.list_backups())}"
-        )
-
-    def on_apply_profile(self):
-        name = self.profile_var.get()
-        found = [p for p in sc.PROFILES if p[0] == name]
-        if not found:
-            messagebox.showwarning("Профиль", "Выберите профиль из списка.")
+    def on_dismiss_audio_warning(self):
+        """Убрать жёлтое предупреждение: вернуть allowed-rates = [ 44100 48000 ]."""
+        quantum = sc.get_pw_settings()[1]
+        rate = sc.best_native_rate()[0]
+        if not messagebox.askyesno(
+                "Убрать предупреждение",
+                "Вернуть allowed-rates = [ 44100 48000 ] (будет ресемплинг на лету)?\n\n"
+                "Карта физически поддерживает только %d Гц — предупреждение исчезнет,\n"
+                "тогда 48000-контент будет ресемплироваться PipeWire в %d Гц." % (rate, rate)):
             return
-        _, quantum, _, _ = found[0]
-        saved_sink = self.sink_map.get(self.sink_var.get()) or (
-            sc.run_cmd(["pactl", "get-default-sink"]) if sc.has_tool("pactl") else ""
-        )
-        def task():
-            sc.apply_profile(name, quantum)
-            if saved_sink and sc.has_tool("pactl"):
-                sc.run_cmd_full(["pactl", "set-default-sink", saved_sink])
-        self.log(f"Применение профиля '{name}' (quantum={quantum})...")
-        self.run_bg(task, f"Профиль '{name}' применён.")
+        self.log("Убираю предупреждение: allowed-rates = [ 44100 48000 ]…")
 
-    def on_toggle_denoise(self):
-        self.log("Переключение шумодава (Clean Mic)...")
-        self.run_bg(sc.toggle_denoise, "Состояние шумодава обновлено.")
-
-    def on_reset_boost(self):
         def task():
+            sc.make_backup([p for p in [sc.PW_CLOCK_CONF] if os.path.isfile(p)],
+                           "убрать предупреждение (allowed-rates 44100/48000)")
+            sc.profile_apply_file(quantum, rate, allowed=[44100, 48000])
+            sc.restart_pipewire_stack()
+            sc.wait_wp_ready()
+            self.after(0, lambda: self.log(
+                "Готово: allowed-rates = [ 44100 48000 ], quantum %d, частота %d Гц" % (
+                    quantum, rate)))
+
+        self.run_bg(task, "Предупреждение убрано")
+
+    def on_clean_user_configs(self):
+        """Полная очистка пользовательских конфигов PipeWire/WirePlumber."""
+        files = sc.list_user_confs()
+        if not files:
+            self.log("Пользовательских конфигов нет — нечего удалять.")
+            return
+        lines = "\n".join("  • " + p for p in files)
+        if not messagebox.askyesno(
+                "Очистить пользовательские конфиги",
+                "Будут удалены файлы (бэкап создастся автоматически):\n\n" + lines +
+                "\n\nПоследний профиль будет сброшен, PipeWire — перезапущен.\nПродолжить?"):
+            return
+        self.log("Очистка пользовательских конфигов…")
+
+        def task():
+            sc.make_backup(files, "очистка из GUI")
+            n = 0
+            for p in files:
+                try:
+                    os.remove(p)
+                    n += 1
+                except Exception as e:
+                    self.after(0, lambda e=e, p=p: self.log("Не удалось удалить %s: %s" % (p, e)))
+            for base in ("pipewire", "wireplumber"):
+                root_dir = os.path.expanduser("~/.config/%s" % base)
+                if os.path.isdir(root_dir):
+                    for dirpath, _dirs, _files in os.walk(root_dir, topdown=False):
+                        try:
+                            if not os.listdir(dirpath):
+                                os.rmdir(dirpath)
+                        except OSError:
+                            pass
+            try:
+                if os.path.isfile(sc.PROFILE_STATE):
+                    os.remove(sc.PROFILE_STATE)
+            except OSError:
+                pass
+            sc.restart_pipewire_stack()
+            sc.wait_wp_ready()
+            self.after(0, lambda: self.log("Конфиги: удалено %d из %d (бэкап создан)" % (n, len(files))))
+
+        self.run_bg(task, "Очистка конфигов завершена")
+
+    def on_fix_audio(self):
+        """Исправление предупреждений звука (фоновая задача, итог в журнал)."""
+        info = sc.allowed_rates_for_system()
+        energy = sc.audio_energy_issues()
+        platform = energy.get("platform") or "?"
+        single = bool(info.get("fixed"))
+        msg = []
+        if single:
+            msg.append("частота: карта только %d Гц → allowed-rates %s" % (
+                info.get("rate"), info.get("allowed")))
+        msg.append("ALSA Boost: сбросить значения в 0")
+        if single:
+            msg.append("PipeWire будет перезапущен")
+        if platform in ("sof", "acpi"):
+            extra = " (энергосбережение: только предупреждение — автоправки modprobe.d не применяются)"
+        else:
+            extra = " (энергосбережение: рекомендуется подтвердить в --energy-fix)"
+        if not messagebox.askyesno("Исправить звук",
+                                    "Применить исправления?\n\n· " + "\n· ".join(msg) + extra):
+            return
+        self.log("Исправление звука…")
+
+        def task():
+            # 1) сброс ALSA Boost (безопасно, без root)
             n = sc.reset_all_alsa_boosts()
-            self.after(0, lambda: self.log(f"Сброшено ALSA Boost-регуляторов: {n}"))
-        self.run_bg(task)
+            self.after(0, lambda n=n: self.log("ALSA Boost: сброшено регуляторов: %d" % n))
+            # 2) одночастотные карты: ограничить allowed-rates аппаратной частотой
+            if single:
+                res = sc.fix_fixed_rate_cards()
+                self.after(0, lambda r=res: self.log(
+                    "Частота: карта ограничена allowed-rates %s, rate %s Гц (%s)" % (
+                        r.get("allowed"), r.get("rate"), r.get("note"))))
+            else:
+                self.after(0, lambda: self.log("Частота: одночастотных карт нет — не требуется"))
+            # 3) энергосбережение — только рекомендация (применение требует root)
+            self.after(0, lambda: self.log(
+                "Энергосбережение: платформа %s — автоматические правки modprobe.d не применяются"
+                % platform.upper()))
+            for r in energy.get("risky") or []:
+                self.after(0, lambda r=r: self.log("  · " + r))
 
-    def on_force_reset(self):
-        if not messagebox.askyesno("Сброс конфигов", "Удалить все пользовательские конфиги (будет создан бэкап)?"):
-            return
-        self.log("Принудительный сброс пользовательских конфигов...")
-        self.run_bg(lambda: sc.clean_user_confs_flow(force=True), "Пользовательские конфиги сброшены.")
+        self.run_bg(task, "Исправление завершено")
 
-    def on_rollback_dialog(self):
-        snaps = sc.list_backups()
-        if not snaps:
-            messagebox.showinfo("Бэкапы", "Снапшотов пока нет.")
-            return
-
-        win = tk.Toplevel(self)
-        win.title("Выбор снапшота для отката")
-        win.geometry("680x360")
-        win.transient(self)
-        win.grab_set()
-
-        ttk.Label(
-            win, text="Выберите резервную копию (сверху самые свежие):",
-            font=("Sans", 10, "bold"), padding=10
-        ).pack(anchor=tk.W)
-
-        frame = ttk.Frame(win, padding=(10, 0, 10, 8))
-        frame.pack(fill=tk.BOTH, expand=True)
-
-        cols = ("idx", "ts", "desc", "cnt")
-        tv = ttk.Treeview(frame, columns=cols, show="headings")
-        tv.heading("idx", text="№")
-        tv.heading("ts", text="Время создания")
-        tv.heading("desc", text="Описание операции")
-        tv.heading("cnt", text="Файлов")
-        tv.column("idx", width=45, anchor=tk.CENTER, stretch=False)
-        tv.column("ts", width=155, anchor=tk.CENTER, stretch=False)
-        tv.column("desc", width=380, stretch=True)
-        tv.column("cnt", width=65, anchor=tk.CENTER, stretch=False)
-
-        vsb = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=tv.yview)
-        tv.configure(yscrollcommand=vsb.set)
-        tv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        vsb.pack(side=tk.RIGHT, fill=tk.Y)
-
-        for i, (_, man) in enumerate(snaps, 1):
-            tv.insert("", tk.END, iid=str(i), values=(
-                i, man.get("ts", "?"), man.get("description", ""), len(man.get("entries", []))
-            ))
-        tv.selection_set("1")
-
-        def do_rollback(_event=None):
-            sel = tv.selection()
-            if not sel:
-                messagebox.showwarning("Откат", "Выберите снапшот из списка.", parent=win)
-                return
-            idx = int(sel[0])
-            _, man = snaps[idx - 1]
-            desc = man.get("description", "")
-            if not messagebox.askyesno(
-                "Подтверждение отката",
-                f"Восстановить состояние из снапшота #{idx} ({man.get('ts')}: {desc})?",
-                parent=win
-            ):
-                return
-            win.destroy()
-            script_path = os.path.abspath(sc.__file__)
-            self.log(f"Откат снапшота #{idx} ({desc})...")
-            self.run_bg(
-                lambda: subprocess.run([sys.executable, script_path, "--rollback", str(idx)], check=False),
-                f"Откат снапшота #{idx} выполнен."
-            )
-
-        tv.bind("<Double-1>", do_rollback)
-
-        btns = ttk.Frame(win, padding=10)
-        btns.pack(fill=tk.X)
-        ttk.Button(btns, text="Откатить выбранный", command=do_rollback).pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Button(btns, text="Отмена", command=win.destroy).pack(side=tk.RIGHT)
+    def on_bridge_http(self):
+        ok, info = sc.bridge_http_activate()
+        if ok:
+            self.log("HTTP-мост активен: %s" % info.get("url"))
+        else:
+            self.log("HTTP-мост не запущен.")
+        self.refresh_dashboard()
 
     def on_export_report(self):
         def task():
             jp, tp = sc.export_report()
-            self.after(0, lambda: self.log(f"Отчёт сохранён:\n  {jp}\n  {tp}"))
+            self.after(0, lambda: self.log("Отчёт: %s\n        %s" % (jp, tp)))
         self.run_bg(task)
 
-    def on_run_sweep_term(self):
-        sink_name = self.sink_map.get(self.sink_var.get()) or ""
-        if sink_name and sc.has_tool("pactl"):
-            sc.run_cmd_full(["pactl", "set-default-sink", sink_name])
-        script_path = os.path.abspath(sc.__file__)
-        env = os.environ.copy()
-        if sink_name:
-            env["SOUNDCHECK_TARGET_SINK"] = sink_name
-        cmd = f'"{sys.executable}" "{script_path}" --sweep; echo ""; printf "Нажмите Enter для закрытия окна..."; read _'
-        terms = (
-            "x-terminal-emulator", "konsole", "xfce4-terminal",
-            "mate-terminal", "lxterminal", "qterminal", "tilix",
-            "gnome-terminal", "kitty", "alacritty", "xterm"
-        )
-        for term in terms:
-            if shutil.which(term):
-                flag = "--" if term in ("gnome-terminal", "tilix") else "-e"
-                subprocess.Popen([term, flag, "sh", "-c", cmd], env=env)
-                self.log(f"Sweep-тест запущен в {term}.")
-                return
-        messagebox.showinfo("Терминал", f"Запустите в терминале:\npython3 {script_path} --sweep")
+    # --- VU-метр -----------------------------------------------------------
+    def _draw_vu(self, pct):
+        c = self.vu_canvas
+        c.delete("all")
+        w = max(1, c.winfo_width())
+        h = max(1, c.winfo_height())
+        c.create_rectangle(0, 0, w, h, fill=CARD, outline="")
+        fill_w = int(w * max(0.0, min(1.0, pct / 100.0)))
+        if fill_w > 0:
+            c.create_rectangle(0, 0, fill_w, h, fill=FG_OK, outline="")
+            if pct > 85:
+                c.create_rectangle(0, 0, fill_w, h, fill=FG_ERR, outline="")
+
+    def on_sweep_test(self):
+        """Запуск sweep-теста микрофона (в фоне, отчёт в журнал)."""
+        if getattr(self, "_sweep_running", False):
+            self.log("Sweep-тест уже выполняется…")
+            return
+        muted = sc.speaker_is_muted()
+        msg = ("Запустить sweep-тест микрофона?\n\n"
+               "Тест воспроизведёт тон/свип через динамики (громкость %.0f%%) "
+               "и запишет микрофон. В комнате желательна тишина, шумодав будет "
+               "временно отключён и затем возвращён." % sc.SPEAKER_LEVEL)
+        if muted:
+            msg += ("\n\n⚠ Динамики сейчас ЗАГЛУШЕНЫ (mute) — результат будет "
+                    "недостоверным. Включите звук и повторите.")
+        if not messagebox.askyesno("Sweep-тест микрофона", msg):
+            return
+        self._sweep_running = True
+        self.btn_sweep.set_text("Sweep-тест… (выполняется)")
+        self.log("== Sweep-тест микрофона ==")
+
+        def progress(text):
+            self.after(0, lambda t=text: self.log("  " + t))
+
+        def task():
+            try:
+                res = sc.sweep_test_gui(progress=progress)
+                if res.get("error"):
+                    self.after(0, lambda e=res["error"]: self.log("Sweep: ошибка — %s" % e))
+                else:
+                    self.after(0, lambda: self.log(
+                        "Sweep завершён: прогонов %d, микрофон %s%%" % (
+                            len(res.get("runs") or []), res.get("final_mic"))))
+                    if res.get("speaker_muted"):
+                        self.after(0, lambda: self.log(
+                            "  ⚠ динамики были заглушены — результат недостоверен"))
+            finally:
+                def done():
+                    self._sweep_running = False
+                    self.btn_sweep.set_text("Sweep-тест микрофона")
+                self.after(0, done)
+
+        threading.Thread(target=task, daemon=True).start()
+        self.after(0, self.refresh_dashboard)
 
     def on_toggle_vu(self):
         if self.vu_running:
-            self.vu_running = False
-            if self.vu_proc:
-                self.vu_proc.terminate()
-            self.btn_vu.configure(text="Запустить VU-метр")
-            self.vu_bar["value"] = 0
-            self.lbl_vu_pct.configure(text="0.0%")
+            self._stop_vu()
             return
-
-        if not sc.has_tool("arecord"):
-            messagebox.showerror("Ошибка", "Утилита arecord не найдена.")
+        src = self.mic_map.get(self.mic_var.get()) or self._vu_source
+        if not src:
+            src = sc.run_cmd(["pactl", "get-default-source"]) if sc.has_tool("pactl") else ""
+        if src and (src.endswith(".monitor") or src.startswith("easyeffects")):
+            src = ""
+        if not (sc.has_tool("pw-record") or sc.has_tool("arecord")):
+            self.log("Не найден ни pw-record, ни arecord — перехват микрофона невозможен.")
             return
-
+        self._vu_use_pw = sc.has_tool("pw-record")
+        if self._vu_use_pw:
+            # pw-record адресует источник по имени узла PipeWire, поэтому
+            # работает и для alsa_input.*, и после включения шумодава
+            self.log("VU-тест: источник %s" % (src or "по умолчанию"))
+        else:
+            # arecord принимает только имена ALSA-устройств (plughw:0,0, hw:0,0);
+            # если имя не похоже на ALSA — берём устройство по умолчанию
+            alsa_dev = src if src and (src.startswith(("plughw:", "hw:", "front:", "sysdefault:"))) else None
+            self._vu_alsa = alsa_dev
+            self.log("VU-тест: %s" % (alsa_dev or "устройство по умолчанию"))
+        self._vu_gen = getattr(self, "_vu_gen", 0) + 1
+        gen = self._vu_gen
         self.vu_running = True
-        self.btn_vu.configure(text="Остановить VU-метр")
+        self.btn_vu.set_text("■ Стоп VU")
+        use_pw = self._vu_use_pw
+        alsa_dev = getattr(self, "_vu_alsa", None)
 
         def reader():
+            proc = None
             try:
-                self.vu_proc = subprocess.Popen(
-                    ["arecord", "-f", "S16_LE", "-r", str(sc.SAMPLE_RATE), "-c", "1"],
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-                )
-                while self.vu_running and self.vu_proc.poll() is None:
-                    data = self.vu_proc.stdout.read(4096)
+                if use_pw:
+                    # --raw обязателен: без него pw-record пишет в stdout
+                    # AU-контейнер (.snd, big-endian), и сырой s16-парсинг
+                    # даёт «дичь» (уровень 100% при любом сигнале)
+                    cmd = ["pw-record", "--raw", "--rate", str(sc.SAMPLE_RATE),
+                           "--channels", "1", "--format", "s16"]
+                    if src:
+                        cmd += ["--target", src]
+                    cmd += ["-"]
+                else:
+                    cmd = ["arecord", "-f", "S16_LE", "-r", str(sc.SAMPLE_RATE), "-c", "1"]
+                    if alsa_dev:
+                        cmd += ["-D", alsa_dev]
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                if self._vu_gen != gen or not self.vu_running:
+                    proc.terminate()
+                    return
+                self.vu_proc = proc
+                while (self.vu_running and self._vu_gen == gen
+                       and proc.poll() is None):
+                    data = proc.stdout.read(4096)
                     if not data:
                         break
-                    vals = struct.unpack(f"<{len(data) // 2}h", data[:len(data) // 2 * 2])
-                    if vals:
-                        pct = min(100.0, max(abs(v) for v in vals) / 32767 * 100)
-                        self.after(0, lambda v=pct: self._update_vu_ui(v))
-            except Exception:
-                pass
+                    vals = struct.unpack("<%dh" % (len(data) // 2), data[:len(data) // 2 * 2])
+                    if vals and self._vu_gen == gen:
+                        # RMS даёт стабильный уровень; пиковый absmax
+                        # скакал к 100% на одиночных выбросах
+                        rms = (sum(v * v for v in vals) / len(vals)) ** 0.5
+                        raw_pct = min(100.0, rms / 32767 * 100)
+                        # мягкое сглаживание: быстрый подъём, медленный спад
+                        if raw_pct > self.vu_pct:
+                            self.vu_pct += (raw_pct - self.vu_pct) * 0.5
+                        else:
+                            self.vu_pct += (raw_pct - self.vu_pct) * 0.2
+                        self.after(0, lambda v=self.vu_pct: self._update_vu_ui(v))
+            except Exception as e:
+                self.after(0, lambda e=e: self.log("VU-метр: ошибка — %s" % e))
             finally:
-                if self.vu_proc and self.vu_proc.poll() is None:
-                    self.vu_proc.terminate()
+                if proc and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                # если процесс завершился сам (перезапуск PipeWire, занятое
+                # устройство) — возвращаем кнопку в неактивное состояние
+                if self._vu_gen == gen and self.vu_running:
+                    self.vu_running = False
+                    self.vu_proc = None
+                    try:
+                        self.after(0, self._reset_vu_idle)
+                    except Exception:
+                        pass
 
         threading.Thread(target=reader, daemon=True).start()
 
-    def _update_vu_ui(self, pct):
+    def _reset_vu_idle(self):
+        """Сброс VU-метра в неактивный вид (конец сессии)."""
         if self.vu_running:
-            self.vu_bar["value"] = pct
-            self.lbl_vu_pct.configure(text=f"{pct:5.1f}%")
+            return
+        self.vu_pct = 0.0
+        self.btn_vu.set_text("▶ VU-метр")
+        self._update_vu_ui(0.0)
+
+    def _update_vu_ui(self, pct):
+        self.vu_pct = pct
+        self.lbl_vu_pct.configure(text="%3.0f%%" % pct)
+        self._draw_vu(pct)
+
+    def start_gui_ipc(self):
+        """Unix-сокет для команд от трея: show/quit (один экземпляр GUI)."""
+        path = gui_ipc_socket_path()
+        self._gui_ipc_path = path
+        self._gui_ipc_sock = None
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(path)
+            srv.listen(5)
+            srv.settimeout(0.5)
+            self._gui_ipc_sock = srv
+            threading.Thread(target=self._ipc_loop, args=(srv,), daemon=True).start()
+        except OSError:
+            self._gui_ipc_sock = None
+
+    def _ipc_loop(self, srv):
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                with conn:
+                    data = conn.recv(128).decode("utf-8", "ignore").strip()
+            except OSError:
+                continue
+            if not data:
+                continue
+            try:
+                self.after(0, lambda d=data: self._handle_ipc(d))
+            except Exception:
+                pass
+
+    def _handle_ipc(self, cmd):
+        if cmd == "show":
+            self._show_window()
+        elif cmd == "quit":
+            self._on_close()
+
+    def _show_window(self):
+        try:
+            self.deiconify()
+        except Exception:
+            pass
+        try:
+            self.state("normal")
+        except Exception:
+            pass
+        try:
+            self.lift()
+            self.focus_force()
+        except Exception:
+            pass
 
     def _on_close(self):
         self.vu_running = False
         if self.vu_proc and self.vu_proc.poll() is None:
             self.vu_proc.terminate()
+        try:
+            if getattr(self, "_gui_ipc_sock", None):
+                self._gui_ipc_sock.close()
+        except Exception:
+            pass
+        try:
+            p = getattr(self, "_gui_ipc_path", None)
+            if p and os.path.exists(p):
+                os.unlink(p)
+        except Exception:
+            pass
         self.destroy()
 
 
-if __name__ == "__main__":
+# === ЗНАЧОК В СИСТЕМНОМ ТРЕЕ KDE6 ==========================================
+def _runtime_dir():
+    return os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache")
+
+
+def gui_ipc_socket_path():
+    return os.path.join(_runtime_dir(), "soundcheck-gui-%s.sock" % os.getuid())
+
+
+def tray_lock_path():
+    return os.path.join(_runtime_dir(), "soundcheck-tray-%s.lock" % os.getuid())
+
+
+def send_gui_command(cmd):
+    """Отправляет команду уже запущенному GUI (show/quit), если он есть."""
+    path = gui_ipc_socket_path()
+    if not os.path.exists(path):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            s.connect(path)
+            s.sendall((cmd + "\n").encode("utf-8"))
+        return True
+    except OSError:
+        return False
+
+
+def is_kde_desktop():
+    for key in ("XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "KDE_FULL_SESSION"):
+        if "kde" in os.environ.get(key, "").lower():
+            return True
+    return False
+
+
+def _tray_helper_running():
+    try:
+        with open(tray_lock_path(), "r", encoding="utf-8") as f:
+            pid = int((f.read().strip() or "0"))
+        if pid > 0:
+            os.kill(pid, 0)
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def ensure_kde_tray():
+    """Запускает фоновый значок трея KDE (если это KDE и есть PyQt6)."""
+    if os.environ.get("SOUNDCHECK_NO_TRAY"):
+        return False
+    if not is_kde_desktop():
+        return False
+    if _tray_helper_running():
+        return True
+    script = os.path.realpath(__file__)
+    try:
+        p = subprocess.Popen(
+            [sys.executable, script, "--tray"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        threading.Thread(target=p.wait, daemon=True).start()
+    except Exception:
+        return False
+    return True
+
+
+def run_kde_tray():
+    """Фоновый процесс-значок KDE6 (PyQt6 QSystemTrayIcon / StatusNotifierItem)."""
+    try:
+        import fcntl
+    except Exception:
+        return 1
+    lp = tray_lock_path()
+    try:
+        os.makedirs(os.path.dirname(lp), exist_ok=True)
+        lock_f = open(lp, "w", encoding="utf-8")
+    except OSError:
+        return 1
+    try:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock_f.close()
+        return 0
+    lock_f.write(str(os.getpid()))
+    lock_f.flush()
+    try:
+        from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
+        from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QPen, QBrush
+        from PyQt6.QtCore import Qt, QRectF
+    except Exception:
+        return 1
+
+    app = QApplication([sys.argv[0]])
+    app.setQuitOnLastWindowClosed(False)
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        return 0
+
+    pix = QPixmap(64, 64)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(QPen(QColor(BORDER), 2))
+    p.setBrush(QBrush(QColor(BG)))
+    p.drawRoundedRect(2, 2, 60, 60, 14, 14)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(QColor(FG_OK)))
+    p.drawRoundedRect(25, 11, 14, 25, 7, 7)
+    p.setPen(QPen(QColor(FG), 3))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawArc(QRectF(20, 20, 24, 24), 180 * 16, 180 * 16)
+    p.drawLine(32, 45, 32, 53)
+    p.drawLine(24, 53, 40, 53)
+    p.end()
+    icon = QIcon(pix)
+    app.setWindowIcon(icon)
+
+    tray = QSystemTrayIcon(icon)
+    tray.setToolTip("Soundcheck — открыть GUI")
+    menu = QMenu()
+    menu.setStyleSheet(
+        "QMenu { background: %s; color: %s; } "
+        "QMenu::item:selected { background: #334155; }" % (CARD, FG))
+    act_open = menu.addAction("Открыть Soundcheck")
+    menu.addSeparator()
+    act_quit = menu.addAction("Выход (убрать значок)")
+    tray.setContextMenu(menu)
+
+    def open_gui():
+        if send_gui_command("show"):
+            return
+        script = os.path.realpath(__file__)
+        try:
+            subprocess.Popen(
+                [sys.executable, script],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except Exception:
+            pass
+
+    def on_activated(reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger,
+                      QSystemTrayIcon.ActivationReason.DoubleClick):
+            open_gui()
+
+    def quit_all():
+        send_gui_command("quit")
+        tray.hide()
+        app.quit()
+
+    act_open.triggered.connect(open_gui)
+    act_quit.triggered.connect(quit_all)
+    tray.activated.connect(on_activated)
+    tray.show()
+    return app.exec()
+
+
+def main():
+    if "--tray" in sys.argv:
+        return run_kde_tray()
+    if send_gui_command("show"):
+        return 0
     app = SoundcheckGUI()
+    app.start_gui_ipc()
+    ensure_kde_tray()
     app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
