@@ -246,8 +246,11 @@ AUTO_GAIN_SILENCE_RESTORE_TICKS = 3  # сколько тиков тишины, �
 # === EasyEffects: движок нормализации (Autogain) и сжатия (Compressor + Limiter) ===
 EASYEFFECTS_PRESET_NAME = "soundcheck"
 EASYEFFECTS_OUTPUT_DIR = os.path.expanduser("~/.local/share/easyeffects/output")
+EASYEFFECTS_CONFIG_OUTPUT_DIR = os.path.expanduser("~/.config/easyeffects/output")
 EASYEFFECTS_PRESET_PATH = os.path.join(EASYEFFECTS_OUTPUT_DIR,
                                        EASYEFFECTS_PRESET_NAME + ".json")
+EASYEFFECTS_CONFIG_PRESET_PATH = os.path.join(EASYEFFECTS_CONFIG_OUTPUT_DIR,
+                                              EASYEFFECTS_PRESET_NAME + ".json")
 EASYEFFECTS_DEFAULT = {
     "autogain_target": -18.0,      # целевая громкость Autogain, dB (LUFS)
     "silence_threshold": -70.0,    # порог тишины Autogain, dB
@@ -3760,6 +3763,9 @@ def save_autogain_state(st):
     return st
 
 # === EasyEffects: движок нормализации (Autogain) и сжатия (Compressor + Limiter) ===
+_EE_CAPS_CACHE = None
+_EE_VERSION_CACHE = None
+
 def easyeffects_installed():
     return has_tool("easyeffects")
 
@@ -3767,8 +3773,92 @@ def _ee_run(args, timeout=5):
     return run_cmd_full(["easyeffects", *args], timeout=timeout,
                         env={"LC_ALL": "C"})
 
+def easyeffects_version():
+    global _EE_VERSION_CACHE
+    if not easyeffects_installed():
+        return (0, 0, 0)
+    if _EE_VERSION_CACHE is not None:
+        return _EE_VERSION_CACHE
+    ver = (0, 0, 0)
+    _rc, out, err = run_cmd_full(["easyeffects", "--version"], timeout=3,
+                                 env={"LC_ALL": "C"})
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", (out or "") + " " + (err or ""))
+    if m:
+        parts = [int(x) if x is not None else 0 for x in m.groups()]
+        while len(parts) < 3:
+            parts.append(0)
+        ver = tuple(parts[:3])
+        _EE_VERSION_CACHE = ver
+    return ver
+
+def easyeffects_cli_caps():
+    """Определяет поддерживаемые CLI-флаги по `easyeffects --help`."""
+    global _EE_CAPS_CACHE
+    caps = {
+        "help_ok": False,
+        "service_mode": False,
+        "gapplication_service": False,
+        "hide_window": None,
+        "load_preset": False,
+        "last_loaded": False,
+        "bypass": False,
+    }
+    if not easyeffects_installed():
+        return caps
+    if _EE_CAPS_CACHE is not None:
+        return _EE_CAPS_CACHE
+    rc, out, err = run_cmd_full(["easyeffects", "--help"], timeout=4,
+                                env={"LC_ALL": "C"})
+    txt = (out or "") + "\n" + (err or "")
+    caps["help_ok"] = bool(txt.strip())
+    if txt:
+        caps["service_mode"] = "--service-mode" in txt
+        caps["gapplication_service"] = "--gapplication-service" in txt
+        if "--hide-window" in txt:
+            caps["hide_window"] = "--hide-window"
+        elif re.search(r"(?<![\w-])-w(?![\w-])", txt):
+            caps["hide_window"] = "-w"
+        caps["load_preset"] = (
+            "--load-preset" in txt or
+            bool(re.search(r"(?<![\w-])-l(?![\w-])", txt)))
+        caps["last_loaded"] = (
+            "--last-loaded-preset" in txt or
+            bool(re.search(r"(?<![\w-])-a(?![\w-])", txt)))
+        caps["bypass"] = (
+            "--bypass" in txt or
+            bool(re.search(r"(?<![\w-])-b(?![\w-])", txt)))
+    _EE_CAPS_CACHE = caps
+    return caps
+
+def _ee_bypass_supported():
+    caps = easyeffects_cli_caps()
+    if not caps.get("help_ok"):
+        return True  # help недоступен — пробуем старый путь
+    return bool(caps.get("bypass"))
+
+def _ee_last_loaded_supported():
+    caps = easyeffects_cli_caps()
+    if not caps.get("help_ok"):
+        return True
+    return bool(caps.get("last_loaded"))
+
+def easyeffects_output_dirs():
+    """Каталоги output-пресетов с учётом версии EasyEffects.
+
+    EasyEffects 8.x использует ~/.local/share/easyeffects/output,
+    EasyEffects 6.x/7.x (включая ALT p10/p11) — ~/.config/easyeffects/output.
+    """
+    v = easyeffects_version()
+    if v and v[0] > 0:
+        if v[0] < 8:
+            return [EASYEFFECTS_CONFIG_OUTPUT_DIR]
+        return [EASYEFFECTS_OUTPUT_DIR]
+    return [EASYEFFECTS_OUTPUT_DIR, EASYEFFECTS_CONFIG_OUTPUT_DIR]
+
 def _ee_bypass_state():
     """'1' — bypass включён (обработка выключена), '2' — обработка активна, None — неизвестно."""
+    if not _ee_bypass_supported():
+        return None
     rc, out, err = _ee_run(["-b", "3"], timeout=3)
     if rc != 0:
         return None
@@ -3777,6 +3867,7 @@ def _ee_bypass_state():
 
 def _ensure_easyeffects_installed():
     """Автоматически устанавливает EasyEffects пакетным менеджером дистрибутива."""
+    global _EE_CAPS_CACHE, _EE_VERSION_CACHE
     if easyeffects_installed():
         return True
     pkg_cmd = _detect_pkg_cmd(["easyeffects"])
@@ -3787,6 +3878,8 @@ def _ensure_easyeffects_installed():
         _run_as_root(["apt-get", "update"])
     if not _run_as_root(pkg_cmd):
         _log_debug(f"[easyeffects] install failed: {' '.join(pkg_cmd)}")
+    _EE_CAPS_CACHE = None
+    _EE_VERSION_CACHE = None
     return easyeffects_installed()
 
 def build_easyeffects_preset(st=None):
@@ -3836,10 +3929,14 @@ def build_easyeffects_preset(st=None):
 
 def write_easyeffects_preset(st=None):
     preset = build_easyeffects_preset(st)
-    os.makedirs(EASYEFFECTS_OUTPUT_DIR, exist_ok=True)
-    with open(EASYEFFECTS_PRESET_PATH, "w", encoding="utf-8") as f:
-        json.dump(preset, f, ensure_ascii=False, indent=2)
-    return EASYEFFECTS_PRESET_PATH
+    paths = []
+    for out_dir in easyeffects_output_dirs():
+        os.makedirs(out_dir, exist_ok=True)
+        path = os.path.join(out_dir, EASYEFFECTS_PRESET_NAME + ".json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(preset, f, ensure_ascii=False, indent=2)
+        paths.append(path)
+    return paths[0] if paths else EASYEFFECTS_PRESET_PATH
 
 def easyeffects_service_running():
     try:
@@ -3861,41 +3958,113 @@ def easyeffects_service_running():
         pass
     return False
 
+def _ee_service_candidates():
+    """Варианты запуска службы EasyEffects с учётом версии CLI."""
+    caps = easyeffects_cli_caps()
+    hide = caps.get("hide_window")
+    cands = []
+    if caps.get("service_mode"):
+        args = ["--service-mode"]
+        if hide:
+            args.append(hide)
+        cands.append(args)
+    if caps.get("gapplication_service"):
+        cands.append(["--gapplication-service"])
+    if not cands:
+        v = easyeffects_version()
+        if v and v[0] >= 8:
+            cands.append(["--service-mode", "--hide-window"])
+            cands.append(["--gapplication-service"])
+        else:
+            # старые EasyEffects (ALT p10/p11, 6.x/7.x) используют
+            # --gapplication-service вместо --service-mode
+            cands.append(["--gapplication-service"])
+            cands.append(["--service-mode", "--hide-window"])
+    if hide and not any(hide in c for c in cands):
+        cands.append([hide])
+    return cands
+
+def _ee_kill_child(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    deadline = time.time() + 1.0
+    while time.time() < deadline and proc.poll() is None:
+        time.sleep(0.05)
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
 def start_easyeffects_service(timeout=8.0):
     if not easyeffects_installed():
         return False
     if easyeffects_service_running():
         return True
-    try:
-        subprocess.Popen(["easyeffects", "--service-mode", "--hide-window"],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True,
-                         env=os.environ.copy())
-    except Exception as e:
-        _log_debug(f"[easyeffects] service start failed: {e}")
-        return False
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if easyeffects_service_running():
-            rc, out, err = _ee_run(["-b", "3"], timeout=3)
-            if rc == 0:
-                return True
-        time.sleep(0.2)
+    for svc_args in _ee_service_candidates():
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                ["easyeffects", *svc_args],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+                env=os.environ.copy())
+        except Exception as e:
+            _log_debug(f"[easyeffects] service start failed ({' '.join(svc_args)}): {e}")
+            continue
+        deadline = time.time() + timeout
+        ok = False
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            if easyeffects_service_running():
+                if not _ee_bypass_supported():
+                    ok = True
+                    break
+                rc, out, err = _ee_run(["-b", "3"], timeout=3)
+                if rc == 0:
+                    ok = True
+                    break
+            time.sleep(0.2)
+        if ok:
+            return True
+        _ee_kill_child(proc)
+        _log_debug("[easyeffects] service start attempt failed: " + " ".join(svc_args))
     return easyeffects_service_running()
 
 def easyeffects_active_preset():
+    if not _ee_last_loaded_supported():
+        return None
     rc, out, err = _ee_run(["-a", "output"], timeout=3)
     if rc != 0:
         return None
-    return (out or "").strip() or None
+    txt = (out or "").strip()
+    if not txt:
+        return None
+    if ":" in txt:
+        txt = txt.split(":", 1)[1].strip()
+    return txt.splitlines()[0].strip() or None
+
+def _ee_active_preset_matches(name=EASYEFFECTS_PRESET_NAME):
+    active = easyeffects_active_preset()
+    if not active:
+        return False
+    return active == name or name in active.replace("\n", " ").split()
 
 def easyeffects_load_preset():
     rc, out, err = _ee_run(["-l", EASYEFFECTS_PRESET_NAME], timeout=5)
     if rc != 0:
         return False
+    if not _ee_last_loaded_supported():
+        time.sleep(0.3)
+        return True
     deadline = time.time() + 2.0
     while time.time() < deadline:
-        if easyeffects_active_preset() == EASYEFFECTS_PRESET_NAME:
+        if _ee_active_preset_matches(EASYEFFECTS_PRESET_NAME):
             return True
         time.sleep(0.2)
     return False
@@ -3903,19 +4072,27 @@ def easyeffects_load_preset():
 def easyeffects_status_dict(st=None):
     installed = easyeffects_installed()
     running = installed and easyeffects_service_running()
+    bypass_supported = _ee_bypass_supported()
     bypass = None
     loaded = False
     if running:
-        bypass = _ee_bypass_state()
-        loaded = (easyeffects_active_preset() == EASYEFFECTS_PRESET_NAME)
+        if bypass_supported:
+            bypass = _ee_bypass_state()
+        if _ee_last_loaded_supported():
+            loaded = _ee_active_preset_matches(EASYEFFECTS_PRESET_NAME)
+        else:
+            loaded = (bypass == "2") if bypass_supported else True
+    active = running and loaded and (bypass == "2" if bypass_supported else True)
+    preset_dirs = easyeffects_output_dirs()
+    preset_path = os.path.join(preset_dirs[0], EASYEFFECTS_PRESET_NAME + ".json") if preset_dirs else EASYEFFECTS_PRESET_PATH
     return {
         "installed": installed,
         "running": running,
         "loaded": loaded,
         "bypass": bypass,  # "1" = bypass вкл (обработка выкл), "2" = обработка вкл
-        "active": running and loaded and bypass == "2",
+        "active": active,
         "preset": EASYEFFECTS_PRESET_NAME,
-        "preset_path": EASYEFFECTS_PRESET_PATH,
+        "preset_path": preset_path,
     }
 
 def _easyeffects_activate(st=None):
@@ -3933,16 +4110,21 @@ def _easyeffects_activate(st=None):
     except Exception as e:
         return False, f"не удалось записать пресет EasyEffects: {e}"
     if not start_easyeffects_service():
-        return False, "не удалось запустить службу EasyEffects (easyeffects --service-mode --hide-window)"
+        return False, "не удалось запустить службу EasyEffects"
     if not easyeffects_load_preset():
         return False, "не удалось загрузить пресет 'soundcheck'"
-    _ee_run(["-b", "2"], timeout=4)
-    time.sleep(0.3)
-    if not _ee_bypass_off():
-        return False, "не удалось включить обработку в EasyEffects"
+    if _ee_bypass_supported():
+        _ee_run(["-b", "2"], timeout=4)
+        time.sleep(0.3)
+        if not _ee_bypass_off():
+            return False, "не удалось включить обработку в EasyEffects"
+    else:
+        _log_debug("[easyeffects] bypass command unavailable in this version")
     return True, "EasyEffects: Autogain + Compressor + Limiter активны"
 
 def _ee_bypass_off():
+    if not _ee_bypass_supported():
+        return True
     return _ee_bypass_state() == "2"
 
 def _set_output_volume_wide(pct):
@@ -4574,7 +4756,7 @@ def autoboost_toggle(enabled=None):
         "engine": "easyeffects",
     }
     save_autogain_state(fresh)
-    if easyeffects_installed() and easyeffects_service_running():
+    if easyeffects_installed() and easyeffects_service_running() and _ee_bypass_supported():
         try:
             _ee_run(["-b", "1"], timeout=4)
         except Exception as e:
@@ -5560,7 +5742,7 @@ def _uninstall_stop_processes(progress=None, close_gui=True):
     except Exception:
         pass
     try:
-        if easyeffects_installed() and easyeffects_service_running():
+        if easyeffects_installed() and easyeffects_service_running() and _ee_bypass_supported():
             _ee_run(["-b", "1"], timeout=4)
     except Exception:
         pass
@@ -5604,7 +5786,8 @@ def user_uninstall(close_gui=True, progress=None):
     config_paths = [
         PW_CLOCK_CONF, *LEGACY_CLOCK_CONFS,
         VOICE_FILTER_CONF, VOICE_FILTER_CONF + ".paused",
-        MIC_CHAIN_CONF, EASYEFFECTS_PRESET_PATH, DEBUG_LOG,
+        MIC_CHAIN_CONF, EASYEFFECTS_PRESET_PATH,
+        EASYEFFECTS_CONFIG_PRESET_PATH, DEBUG_LOG,
     ]
     had_audio_conf = any(os.path.isfile(p) for p in (
         PW_CLOCK_CONF, *LEGACY_CLOCK_CONFS, VOICE_FILTER_CONF, MIC_CHAIN_CONF))
