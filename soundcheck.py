@@ -3801,6 +3801,7 @@ def easyeffects_cli_caps():
         "hide_window": None,
         "load_preset": False,
         "last_loaded": False,
+        "active_preset_query": None,
         "bypass": False,
     }
     if not easyeffects_installed():
@@ -3809,7 +3810,9 @@ def easyeffects_cli_caps():
         return _EE_CAPS_CACHE
     rc, out, err = run_cmd_full(["easyeffects", "--help"], timeout=4,
                                 env={"LC_ALL": "C"})
-    txt = (out or "") + "\n" + (err or "")
+    rc2, out2, err2 = run_cmd_full(["easyeffects", "--help-gapplication"],
+                                   timeout=3, env={"LC_ALL": "C"})
+    txt = "\n".join([(out or ""), (err or ""), (out2 or ""), (err2 or "")])
     caps["help_ok"] = bool(txt.strip())
     if txt:
         caps["service_mode"] = "--service-mode" in txt
@@ -3821,9 +3824,16 @@ def easyeffects_cli_caps():
         caps["load_preset"] = (
             "--load-preset" in txt or
             bool(re.search(r"(?<![\w-])-l(?![\w-])", txt)))
-        caps["last_loaded"] = (
-            "--last-loaded-preset" in txt or
-            bool(re.search(r"(?<![\w-])-a(?![\w-])", txt)))
+        # 8.x: -a/--last-loaded-preset <input|output>
+        # 7.x (ALT p11): -a/--active-presets без типа, а -s/--active-preset <input|output>
+        if "--last-loaded-preset" in txt:
+            caps["active_preset_query"] = ["-a", "output"]
+        elif re.search(r"--active-preset(?!s)\b", txt) or \
+                re.search(r"(?m)^\s*-s\b", txt):
+            caps["active_preset_query"] = ["-s", "output"]
+        elif re.search(r"(?m)^\s*-a\b", txt):
+            caps["active_preset_query"] = ["-a"]
+        caps["last_loaded"] = caps["active_preset_query"] is not None
         caps["bypass"] = (
             "--bypass" in txt or
             bool(re.search(r"(?<![\w-])-b(?![\w-])", txt)))
@@ -3836,11 +3846,14 @@ def _ee_bypass_supported():
         return True  # help недоступен — пробуем старый путь
     return bool(caps.get("bypass"))
 
-def _ee_last_loaded_supported():
+def _ee_active_preset_cmd():
     caps = easyeffects_cli_caps()
     if not caps.get("help_ok"):
-        return True
-    return bool(caps.get("last_loaded"))
+        return ["-a", "output"]
+    return caps.get("active_preset_query")
+
+def _ee_last_loaded_supported():
+    return _ee_active_preset_cmd() is not None
 
 def easyeffects_output_dirs():
     """Каталоги output-пресетов с учётом версии EasyEffects.
@@ -3862,8 +3875,14 @@ def _ee_bypass_state():
     rc, out, err = _ee_run(["-b", "3"], timeout=3)
     if rc != 0:
         return None
-    m = re.search(r"([12])", out or "")
-    return m.group(1) if m else None
+    raw = (out or "").strip()
+    # EasyEffects 8.x печатает 1/2, а 7.2.x (ALT) — 0/1:
+    # 0 = bypass выключен (обработка активна), 1 = bypass включён.
+    m = re.search(r"(?<!\d)([012])(?!\d)", raw)
+    if not m:
+        return None
+    val = m.group(1)
+    return "2" if val in ("0", "2") else "1"
 
 def _ensure_easyeffects_installed():
     """Автоматически устанавливает EasyEffects пакетным менеджером дистрибутива."""
@@ -3882,48 +3901,101 @@ def _ensure_easyeffects_installed():
     _EE_VERSION_CACHE = None
     return easyeffects_installed()
 
+def _ee_use_legacy_preset():
+    """True для EasyEffects 6.x/7.x: у них другой набор полей JSON-пресета."""
+    v = easyeffects_version()
+    if v and v[0] > 0:
+        return v[0] < 8
+    caps = easyeffects_cli_caps()
+    return bool(caps.get("help_ok") and
+                caps.get("active_preset_query") == ["-s", "output"])
+
 def build_easyeffects_preset(st=None):
     """JSON-пресет вывода: Autogain (нормализация) → Compressor (сжатие) → Limiter (антиклиппинг)."""
     ee = _ee_settings(st)
+    legacy = _ee_use_legacy_preset()
+
+    autogain = {
+        "bypass": False,
+        "input-gain": 0.0,
+        "output-gain": 0.0,
+        "target": ee["autogain_target"],
+        "silence-threshold": ee["silence_threshold"],
+        "maximum-history": ee["maximum_history"],
+        "reference": EASYEFFECTS_REFERENCE,
+    }
+    if not legacy:
+        autogain["force-silence"] = False
+
+    compressor = {
+        "bypass": False,
+        "input-gain": 0.0,
+        "output-gain": 0.0,
+        "dry": -80.01,
+        "wet": 0.0,
+        "mode": "Downward",
+        "attack": ee["compressor_attack"],
+        "release": ee["compressor_release"],
+        "threshold": ee["compressor_threshold"],
+        "ratio": ee["compressor_ratio"],
+        "knee": ee["compressor_knee"],
+        "makeup": ee["compressor_makeup"],
+    }
+    if legacy:
+        compressor.update({
+            "release-threshold": -100.0,
+            "boost-amount": 6.0,
+            "boost-threshold": -72.0,
+            "stereo-split": False,
+            "sidechain": {
+                "type": "Feed-forward",
+                "mode": "RMS",
+                "source": "Middle",
+                "stereo-split-source": "Left/Right",
+                "preamp": 0.0,
+                "reactivity": 10.0,
+                "lookahead": 0.0,
+            },
+            "hpf-mode": "off",
+            "hpf-frequency": 10.0,
+            "lpf-mode": "off",
+            "lpf-frequency": 20000.0,
+        })
+    else:
+        compressor["dry-wet-balance"] = 100.0
+        compressor["hold"] = 0.0
+
+    limiter = {
+        "bypass": False,
+        "input-gain": 0.0,
+        "output-gain": 0.0,
+        "threshold": ee["limiter_threshold"],
+        "lookahead": 5.0,
+        "attack": 5.0,
+        "release": 50.0,
+    }
+    if legacy:
+        limiter.update({
+            "mode": "Herm Thin",
+            "oversampling": "None",
+            "dithering": "None",
+            "sidechain-preamp": 0.0,
+            "stereo-link": 100.0,
+            "alr": False,
+            "alr-attack": 5.0,
+            "alr-release": 50.0,
+            "alr-knee": 0.0,
+            "gain-boost": True,
+            "external-sidechain": False,
+        })
+
     return {
         "output": {
             "blocklist": [],
             "plugins_order": ["autogain#0", "compressor#0", "limiter#0"],
-            "autogain#0": {
-                "bypass": False,
-                "input-gain": 0.0,
-                "output-gain": 0.0,
-                "target": ee["autogain_target"],
-                "silence-threshold": ee["silence_threshold"],
-                "maximum-history": ee["maximum_history"],
-                "reference": EASYEFFECTS_REFERENCE,
-                "force-silence": False,
-            },
-            "compressor#0": {
-                "bypass": False,
-                "input-gain": 0.0,
-                "output-gain": 0.0,
-                "dry": -80.01,
-                "wet": 0.0,
-                "dry-wet-balance": 100.0,
-                "mode": "Downward",
-                "attack": ee["compressor_attack"],
-                "release": ee["compressor_release"],
-                "threshold": ee["compressor_threshold"],
-                "hold": 0.0,
-                "ratio": ee["compressor_ratio"],
-                "knee": ee["compressor_knee"],
-                "makeup": ee["compressor_makeup"],
-            },
-            "limiter#0": {
-                "bypass": False,
-                "input-gain": 0.0,
-                "output-gain": 0.0,
-                "threshold": ee["limiter_threshold"],
-                "lookahead": 5.0,
-                "attack": 5.0,
-                "release": 50.0,
-            },
+            "autogain#0": autogain,
+            "compressor#0": compressor,
+            "limiter#0": limiter,
         }
     }
 
@@ -4037,9 +4109,10 @@ def start_easyeffects_service(timeout=8.0):
     return easyeffects_service_running()
 
 def easyeffects_active_preset():
-    if not _ee_last_loaded_supported():
+    cmd = _ee_active_preset_cmd()
+    if not cmd:
         return None
-    rc, out, err = _ee_run(["-a", "output"], timeout=3)
+    rc, out, err = _ee_run(cmd, timeout=3)
     if rc != 0:
         return None
     txt = (out or "").strip()
@@ -4053,6 +4126,7 @@ def _ee_active_preset_matches(name=EASYEFFECTS_PRESET_NAME):
     active = easyeffects_active_preset()
     if not active:
         return False
+    active = active.strip().strip("\"'")
     return active == name or name in active.replace("\n", " ").split()
 
 def easyeffects_load_preset():
