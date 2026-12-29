@@ -89,6 +89,32 @@ python3 soundcheck_gui.py     # графическая оболочка
 Клик по нему открывает или поднимает окно Soundcheck; пункт меню
 «Выход (убрать значок)» закрывает GUI и убирает значок.
 
+## Полное удаление
+
+Удаление программы, пользовательских плагинов и настроек доступно только в TUI:
+
+1. Запустите `python3 soundcheck.py` (или установленный `soundcheck.py`).
+2. Выберите пункт меню **`[15]` «Удалить программу»** и подтвердите удаление.
+
+Что удаляется:
+- установленные файлы `~/.local/bin/soundcheck.py`, `soundcheck_gui.py`,
+  `soundcheck-native-host`, ярлык `soundcheck-gui.desktop`;
+- systemd-служба `soundcheck-bridge.service`, расширение Firefox,
+  native-messaging манифест и userscript-коннектор;
+- KDE-трей, HTTP-мост, native-host и фоновый watcher автоусиления;
+- конфиги PipeWire: буфер/частота, шумодав `Clean Mic` и пресет filter-chain;
+- пользовательские LADSPA-плагины `RNNoise` / `DeepFilterNet` в
+  `~/.local/lib/ladspa`;
+- пресет EasyEffects `soundcheck.json`, состояние, профили, бэкапы, мост,
+  лог и runtime-файлы GUI/трея.
+
+При удалении отключается обработка EasyEffects, восстанавливается сохранённый
+уровень микрофона и перезапускается PipeWire, если удалялись его конфиги.
+Системные пакеты дистрибутива (`PipeWire`, `alsa-utils`, `tkinter`, `rich`,
+EasyEffects и т. п.) автоматически не удаляются, чтобы не повредить систему;
+экспортированные отчёты `~/soundcheck_*.json` и `*.txt` остаются, их можно
+удалить вручную.
+
 ## Требования
 
 - Python 3.8+

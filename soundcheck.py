@@ -5177,7 +5177,7 @@ MENU = (
     "[bold cyan] 3[/bold cyan] PipeWire  [bold cyan] 7[/bold cyan] Профили\n"
     "[bold cyan] 4[/bold cyan] KDE       [bold cyan] 8[/bold cyan] Шумодав\n"
     "[bold cyan]11[/bold cyan] Быстрый фикс   [bold cyan]13[/bold cyan] Автоусиление   "
-    "[bold cyan]14[/bold cyan] HTTP-мост\n"
+    "[bold cyan]14[/bold cyan] HTTP-мост   [bold cyan]15[/bold cyan] Удалить программу\n"
     "Выбор: ")
 
 def details_view(n):
@@ -5338,6 +5338,8 @@ def main_loop():
             autoboost_menu()
         elif ch == "14":
             bridge_http_menu()
+        elif ch == "15":
+            uninstall_mode()
         elif ch in ("m", "ь"):
             console.clear(); render_dashboard()
         if ch not in ("1", "m"):
@@ -5490,37 +5492,208 @@ def user_install():
     print(f"    манифест: {paths['nm_manifest']}")
     return True
 
-def user_uninstall():
-    """Удаляет установленные пользовательские файлы (мост останавливается)."""
+def _uninstall_out(progress, msg):
+    if progress:
+        try:
+            progress(msg)
+        except Exception:
+            pass
+    else:
+        print(msg)
+
+def _uninstall_remove(path, removed, progress):
+    """Удаляет файл/каталог и добавляет путь в список удалённого."""
+    if not os.path.lexists(path):
+        return False
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+            removed.append(path + "/")
+        else:
+            os.remove(path)
+            removed.append(path)
+        return True
+    except Exception as e:
+        _uninstall_out(progress, "[uninstall] Не удалось удалить %s: %s" % (path, e))
+        return False
+
+def _terminate_pid(pid):
+    if not pid or pid <= 0 or pid == os.getpid():
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
+    deadline = time.time() + 0.8
+    while time.time() < deadline and _pid_alive(pid):
+        time.sleep(0.05)
+    if _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+def _soundcheck_procs_with(arg):
+    pids = []
+    try:
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            if pid == os.getpid():
+                continue
+            cmd = _cmdline_of(pid)
+            if not cmd or "soundcheck_gui.py" in cmd:
+                continue
+            if "soundcheck.py" not in cmd and "/soundcheck" not in cmd:
+                continue
+            if arg in cmd:
+                pids.append(pid)
+    except Exception:
+        pass
+    return pids
+
+def _uninstall_stop_processes(progress=None, close_gui=True):
+    """Останавливает watcher, мост, native-host, трей и (опционально) GUI."""
+    try:
+        stop_autoboost_watcher()
+    except Exception:
+        pass
+    try:
+        if easyeffects_installed() and easyeffects_service_running():
+            _ee_run(["-b", "1"], timeout=4)
+    except Exception:
+        pass
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache")
+    uid = os.getuid()
+    sock = os.path.join(runtime, "soundcheck-gui-%s.sock" % uid)
+    lock = os.path.join(runtime, "soundcheck-tray-%s.lock" % uid)
+    if close_gui and os.path.exists(sock):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.5)
+                s.connect(sock)
+                s.sendall(b"quit\n")
+            time.sleep(0.4)
+        except Exception:
+            pass
+    try:
+        with open(lock, "r", encoding="utf-8") as f:
+            pid = int((f.read().strip() or "0"))
+        if pid > 0 and pid != os.getpid():
+            cmd = _cmdline_of(pid)
+            if "soundcheck_gui.py" in cmd and "--tray" in cmd:
+                _terminate_pid(pid)
+    except Exception:
+        pass
+    for pid in _soundcheck_procs_with("--bridge"):
+        _terminate_pid(pid)
+    for pid in _soundcheck_procs_with("--native-messaging"):
+        _terminate_pid(pid)
+
+def user_uninstall(close_gui=True, progress=None):
+    """Полное удаление пользовательской установки Soundcheck.
+
+    Удаляются программа, ярлык, systemd-служба, расширение Firefox и
+    native-host, пользовательские LADSPA-плагины, пресет EasyEffects,
+    конфиги PipeWire, состояние, бэкапы, KDE-трей и фоновые процессы.
+    Системные пакеты дистрибутива не удаляются.
+    """
     paths = _install_paths()
     removed = []
+    config_paths = [
+        PW_CLOCK_CONF, *LEGACY_CLOCK_CONFS,
+        VOICE_FILTER_CONF, VOICE_FILTER_CONF + ".paused",
+        MIC_CHAIN_CONF, EASYEFFECTS_PRESET_PATH, DEBUG_LOG,
+    ]
+    had_audio_conf = any(os.path.isfile(p) for p in (
+        PW_CLOCK_CONF, *LEGACY_CLOCK_CONFS, VOICE_FILTER_CONF, MIC_CHAIN_CONF))
     if has_tool("systemctl"):
         run_cmd_full(["systemctl", "--user", "disable", "--now",
                       "soundcheck-bridge.service"], timeout=5)
-    for key in ("soundcheck", "gui", "desktop", "service", "connector",
+    _uninstall_stop_processes(progress, close_gui=close_gui)
+    # Вернуть исходный уровень микрофона, сохранённый шумодавом
+    try:
+        prev_vol = pop_denoise_prev_vol()
+        if prev_vol is not None:
+            set_mic_volume_pct(prev_vol)
+    except Exception:
+        pass
+    # Конфиги PipeWire/EasyEffects и лог
+    for p in config_paths:
+        _uninstall_remove(p, removed, progress)
+    # Пользовательские LADSPA-плагины, скачанные Soundcheck
+    ladspa_dir = os.path.expanduser("~/.local/lib/ladspa")
+    for fn in ("librnnoise_ladspa.so", "libdeep_filter_ladspa.so"):
+        _uninstall_remove(os.path.join(ladspa_dir, fn), removed, progress)
+    try:
+        if os.path.isdir(ladspa_dir) and not os.listdir(ladspa_dir):
+            os.rmdir(ladspa_dir)
+            removed.append(ladspa_dir + "/")
+    except OSError:
+        pass
+    # Файлы установки (вне BASE_DIR)
+    for key in ("soundcheck", "gui", "desktop", "service",
                 "native_host", "nm_manifest"):
-        p = paths[key]
-        if os.path.isfile(p):
-            try:
-                os.remove(p)
-                removed.append(p)
-            except OSError:
-                pass
-    if os.path.isdir(paths["extension"]):
+        _uninstall_remove(paths[key], removed, progress)
+    _uninstall_remove(os.path.join(paths["apps"], "soundcheck.desktop"),
+                      removed, progress)
+    sym = os.path.join(paths["bin"], "soundcheck")
+    if os.path.islink(sym):
         try:
-            shutil.rmtree(paths["extension"])
-            removed.append(paths["extension"] + "/")
-        except Exception:
+            tgt = os.path.realpath(sym)
+            if tgt == os.path.realpath(paths["soundcheck"]) or \
+                    "soundcheck.py" in os.readlink(sym):
+                _uninstall_remove(sym, removed, progress)
+        except OSError:
             pass
+    # Состояние, профили, бэкапы, bridge, расширение и коннектор
+    _uninstall_remove(paths["extension"], removed, progress)
+    _uninstall_remove(paths["connector"], removed, progress)
+    _uninstall_remove(BASE_DIR, removed, progress)
+    # Runtime-файлы GUI/трея
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache")
+    uid = os.getuid()
+    for fn in ("soundcheck-gui-%s.sock" % uid, "soundcheck-tray-%s.lock" % uid):
+        _uninstall_remove(os.path.join(runtime, fn), removed, progress)
     if has_tool("systemctl"):
         run_cmd_full(["systemctl", "--user", "daemon-reload"], timeout=5)
+    if had_audio_conf:
+        try:
+            restart_pipewire_stack()
+            wait_wp_ready()
+        except Exception:
+            pass
     if removed:
-        print("[uninstall] Удалено:")
+        _uninstall_out(progress, "[uninstall] Удалено (%d):" % len(removed))
         for p in removed:
-            print("  " + p)
+            _uninstall_out(progress, "  " + p)
     else:
-        print("[uninstall] Установленных файлов не найдено.")
+        _uninstall_out(progress, "[uninstall] Установленных файлов и настроек Soundcheck не найдено.")
+    _uninstall_out(progress, "[uninstall] Системные пакеты (PipeWire, alsa-utils, tkinter и т. п.) не удалялись.")
     return True
+
+def uninstall_mode():
+    """Интерактивный режим удаления в TUI."""
+    console.clear()
+    console.print(Panel(
+        "[bold red]Полное удаление Soundcheck[/bold red]\n\n"
+        "Будут удалены программа, плагины и пользовательские компоненты,\n"
+        "конфиги PipeWire, шумодав, бэкапы, расширение Firefox,\n"
+        "systemd-служба моста, фоновые процессы и KDE-трей.\n\n"
+        "Системные пакеты (PipeWire, alsa-utils, tkinter и т. п.) не удаляются.",
+        title="Режим удаления", border_style="red"))
+    try:
+        ans = input("Введите 'да' для полного удаления (любое другое — отмена): ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        console.print("\nОтменено.")
+        return
+    if ans not in ("да", "д", "yes", "y"):
+        console.print("[yellow]Удаление отменено.[/yellow]")
+        return
+    user_uninstall(close_gui=True)
+    console.print("[green]Soundcheck удалён. Завершение работы…[/green]")
+    sys.exit(0)
 
 def is_installed_location():
     """True, если скрипт запущен из места пользовательской установки (~/.local/bin)."""
@@ -5642,8 +5815,6 @@ def main():
     parser.add_argument("--reset", action="store_true", help="Принудительный сброс конфигов пользователя (с бэкапом)")
     parser.add_argument("--install", action="store_true",
                         help="Установить в пространство пользователя (~/.local/bin, .desktop, systemd --user)")
-    parser.add_argument("--uninstall", action="store_true",
-                        help="Удалить пользовательскую установку")
     parser.add_argument("--autoboost", nargs="?", const="now", default=None,
                         choices=["status", "now", "toggle", "enable", "disable", "devices", "watch"],
                         help="Автоусиление/нормализация вывода: status|now|toggle|enable|disable|devices|watch")
@@ -5670,8 +5841,6 @@ def main():
         sys.exit(native_messaging_loop())
     if args.install:
         sys.exit(0 if user_install() else 1)
-    if args.uninstall:
-        sys.exit(0 if user_uninstall() else 1)
     if not args.no_install_offer:
         maybe_offer_install()
     if args.check:
