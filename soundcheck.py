@@ -110,21 +110,38 @@ def _run_as_root(argv):
         return False
     return subprocess.run(full_argv, check=False).returncode == 0
 
+FIRST_RUN_TK_MARKER = os.path.expanduser(
+    "~/.local/share/soundcheck/tkinter_first_run_checked")
+
+
+def _mark_first_run_tk_checked():
+    try:
+        os.makedirs(os.path.dirname(FIRST_RUN_TK_MARKER), exist_ok=True)
+        with open(FIRST_RUN_TK_MARKER, "w", encoding="utf-8") as f:
+            f.write("tkinter checked\n")
+    except OSError:
+        pass
+
+
 def ensure_dependencies(need_gui=False):
     missing = []
-    py_pkgs = py_pkg_names(need_gui=need_gui)
+    py_pkgs = py_pkg_names(need_gui=True)
     try:
         import rich  # noqa: F401
     except ImportError:
         missing.append(py_pkgs["rich"])
     if not all(shutil.which(t) for t in ("aplay", "arecord", "amixer")):
         missing.append("alsa-utils")
-    if need_gui:
+    # На первом запуске проверяем tkinter даже в TUI, чтобы GUI потом
+    # сразу работал без отдельной ручной установки пакета.
+    first_tk_check = not os.path.exists(FIRST_RUN_TK_MARKER)
+    if need_gui or first_tk_check:
         try:
             import tkinter  # noqa: F401
         except ImportError:
             missing.append(py_pkgs["tkinter"])
     if not missing:
+        _mark_first_run_tk_checked()
         return True
     print(f"Отсутствуют необходимые пакеты: {', '.join(missing)}")
     cmd = _detect_pkg_cmd(missing)
@@ -140,7 +157,17 @@ def ensure_dependencies(need_gui=False):
         return False
     if shutil.which("apt-get"):
         _run_as_root(["apt-get", "update"])
-    return _run_as_root(cmd)
+    ok = _run_as_root(cmd)
+    if ok and (need_gui or first_tk_check):
+        try:
+            import tkinter  # noqa: F401
+        except ImportError:
+            print(f"Пакет tkinter установлен, но модуль не импортируется. "
+                  f"Проверьте пакет: {py_pkgs['tkinter']}")
+            return False
+    if ok:
+        _mark_first_run_tk_checked()
+    return ok
 
 if not ensure_dependencies(need_gui=False):
     sys.exit(1)

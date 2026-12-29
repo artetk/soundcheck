@@ -16,6 +16,7 @@
 import os
 import sys
 import re
+import shlex
 import struct
 import shutil
 import socket
@@ -220,16 +221,18 @@ class FlatButton(tk.Button):
 class InstallWindow(tk.Toplevel):
     """Окно автоустановщика компонентов: пароль sudo, журнал, прогресс.
 
-    Пароль передаётся только в stdin `sudo -S` (через SUDO_ASKPASS-скрипт во
-    временном каталоге с правами 0700) и нигде не логируется.
+    Пароль запрашивается один раз на всю установку и передаётся sudo через
+    временный SUDO_ASKPASS-скрипт (каталог 0700, файл пароля 0600) и нигде не
+    логируется. Для сенсорных экранов по клику на поле пароля появляется
+    встроенная экранная клавиатура.
     """
 
     def __init__(self, parent, missing, on_done=None):
         super().__init__(parent)
         self.title("Soundcheck — установка компонентов")
-        self.geometry("640x460")
+        self.geometry("760x680")
         self.configure(bg=BG)
-        self.minsize(560, 400)
+        self.minsize(660, 560)
         self.transient(parent)
         self.grab_set()
         self.on_done = on_done
@@ -237,6 +240,13 @@ class InstallWindow(tk.Toplevel):
         self.q = queue.Queue()
         self.proc = None
         self.askpass_dir = None
+        self._closing = False
+        self._notified = False
+        self._install_finished = False
+        self._kb_visible = False
+        self._kb_layout = "en"
+        self._kb_shift = False
+        self._kb_letter_btns = []
         self._build()
         self.after(80, self._poll_queue)
 
@@ -260,6 +270,12 @@ class InstallWindow(tk.Toplevel):
         tk.Label(pw_frame, text="(нужен, если нет прав root)", bg=BG,
                  fg=FG_DIM, font=("Sans", 8)).pack(side=tk.LEFT)
         self.ent_pw.bind("<Return>", lambda _e: self.start())
+        self.ent_pw.bind("<Button-1>", self._on_pw_click)
+        self.ent_pw.bind("<FocusIn>", self._on_pw_click)
+
+        # Экранная клавиатура создаётся скрытой и появляется при касании
+        # поля пароля (поддержка сенсорных экранов).
+        self._build_keyboard()
 
         self.lbl_status = tk.Label(self, text="Готово к установке", bg=BG, fg=FG_DIM,
                                    font=("Sans", 9), anchor="w")
@@ -286,14 +302,134 @@ class InstallWindow(tk.Toplevel):
         self.txt.see(tk.END)
         self.txt.configure(state=tk.DISABLED)
 
+    # --- экранная клавиатура для сенсорных экранов -------------------------
+    def _build_keyboard(self):
+        self.kb_frame = tk.Frame(self, bg=CARD, highlightbackground=BORDER,
+                                 highlightthickness=1)
+        self._kb_grid = tk.Frame(self.kb_frame, bg=CARD)
+        self._kb_grid.pack(fill=tk.X, padx=6, pady=6)
+        for col in range(10):
+            self._kb_grid.columnconfigure(col, weight=1, uniform="kb")
+        self._render_keyboard()
+
+    def _kb_key(self, row, col, text, cmd, colspan=1, accent=False):
+        bg = "#e2e8f0" if accent else CARD_HOVER
+        fg = "#0f172a" if accent else FG
+        b = tk.Button(self._kb_grid, text=text, command=cmd, bg=bg, fg=fg,
+                      activebackground="#cbd5e1" if accent else "#334155",
+                      activeforeground=fg, relief=tk.FLAT, bd=0,
+                      padx=4, pady=6, font=("Sans", 11, "bold" if accent else "normal"),
+                      takefocus=0, highlightthickness=0, cursor="hand2")
+        b.grid(row=row, column=col, columnspan=colspan, sticky="ew", padx=2, pady=2)
+        return b
+
+    def _render_keyboard(self):
+        for w in self._kb_grid.winfo_children():
+            w.destroy()
+        self._kb_letter_btns = []
+        if self._kb_layout == "ru":
+            rows = ("1234567890", "йцукенгшщз", "фывапролдж", "ячсмить")
+        else:
+            rows = ("1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm")
+        symbols = "@#$%&-_.!?"
+
+        for i, ch in enumerate(rows[0]):
+            self._kb_key(0, i, ch, lambda c=ch: self._kb_insert(c))
+        for i, ch in enumerate(rows[1]):
+            b = self._kb_key(1, i, ch.upper() if self._kb_shift else ch,
+                             lambda c=ch: self._kb_insert(c.upper() if self._kb_shift else c))
+            self._kb_letter_btns.append((b, ch))
+        for i, ch in enumerate(rows[2]):
+            b = self._kb_key(2, i, ch.upper() if self._kb_shift else ch,
+                             lambda c=ch: self._kb_insert(c.upper() if self._kb_shift else c))
+            self._kb_letter_btns.append((b, ch))
+
+        self._kb_shift_btn = self._kb_key(
+            3, 0, "⇧", self._kb_toggle_shift,
+            accent=self._kb_shift)
+        for i, ch in enumerate(rows[3]):
+            b = self._kb_key(3, i + 1, ch.upper() if self._kb_shift else ch,
+                             lambda c=ch: self._kb_insert(c.upper() if self._kb_shift else c))
+            self._kb_letter_btns.append((b, ch))
+        self._kb_key(3, 8, "⌫", self._kb_backspace, colspan=2)
+
+        for i, ch in enumerate(symbols):
+            self._kb_key(4, i, ch, lambda c=ch: self._kb_insert(c))
+
+        layout_text = "РУС" if self._kb_layout == "en" else "EN"
+        self._kb_key(5, 0, layout_text, self._kb_toggle_layout, colspan=2)
+        self._kb_key(5, 2, "Пробел", lambda: self._kb_insert(" "), colspan=3)
+        self._kb_key(5, 5, "Очистить", self._kb_clear, colspan=2)
+        self._kb_key(5, 7, "Скрыть", self._hide_keyboard)
+        self._kb_key(5, 8, "Ввод", self.start, colspan=2, accent=True)
+
+    def _on_pw_click(self, _event=None):
+        if not self._install_finished and not self._closing:
+            self._show_keyboard()
+
+    def _show_keyboard(self):
+        if self._kb_visible or self._closing:
+            return
+        try:
+            self.kb_frame.pack(fill=tk.X, padx=16, pady=(0, 8),
+                               before=self.lbl_status)
+            self._kb_visible = True
+        except Exception:
+            pass
+
+    def _hide_keyboard(self):
+        try:
+            self.kb_frame.pack_forget()
+        except Exception:
+            pass
+        self._kb_visible = False
+
+    def _kb_insert(self, ch):
+        if self._install_finished or self._closing:
+            return
+        self.pw_var.set(self.pw_var.get() + ch)
+        try:
+            self.ent_pw.icursor(tk.END)
+        except Exception:
+            pass
+
+    def _kb_backspace(self):
+        if self._install_finished or self._closing:
+            return
+        self.pw_var.set(self.pw_var.get()[:-1])
+        try:
+            self.ent_pw.icursor(tk.END)
+        except Exception:
+            pass
+
+    def _kb_clear(self):
+        if not self._install_finished:
+            self.pw_var.set("")
+
+    def _kb_toggle_shift(self):
+        self._kb_shift = not self._kb_shift
+        for btn, ch in self._kb_letter_btns:
+            btn.configure(text=ch.upper() if self._kb_shift else ch)
+        self._kb_shift_btn.configure(
+            bg="#e2e8f0" if self._kb_shift else CARD_HOVER,
+            fg="#0f172a" if self._kb_shift else FG)
+
+    def _kb_toggle_layout(self):
+        self._kb_layout = "ru" if self._kb_layout == "en" else "en"
+        self._render_keyboard()
+
     def _make_askpass(self, password):
-        """Временный SUDO_ASKPASS-скрипт с паролем (каталог 0700, файл 0600)."""
-        import tempfile, stat
+        """Временный SUDO_ASKPASS-скрипт (каталог 0700, пароль в файле 0600)."""
+        import tempfile
         d = tempfile.mkdtemp(prefix="soundcheck_sudo_")
         os.chmod(d, 0o700)
+        pw_file = os.path.join(d, "pw")
+        with open(pw_file, "w", encoding="utf-8") as f:
+            f.write(password + "\n")
+        os.chmod(pw_file, 0o600)
         p = os.path.join(d, "askpass.sh")
         with open(p, "w", encoding="utf-8") as f:
-            f.write("#!/bin/sh\nprintf '%s\\n' \"$SOUNDCHECK_SUDO_PW\"\n")
+            f.write("#!/bin/sh\ncat \"$(dirname \"$0\")/pw\"\n")
         os.chmod(p, 0o700)
         self.askpass_dir = d
         return p
@@ -304,9 +440,30 @@ class InstallWindow(tk.Toplevel):
         self.askpass_dir = None
 
     def start(self):
-        if self.proc is not None:
+        if self.proc is not None or self._install_finished or self._closing:
             return
         password = self.pw_var.get()
+        # Если sudo требует пароль, а поле пустое — не запускаем установку,
+        # а открываем экранную клавиатуру и просим ввести пароль один раз.
+        if os.geteuid() != 0 and sc.has_tool("sudo") and not password:
+            try:
+                probe = subprocess.run(
+                    ["sudo", "-n", "true"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=5)
+                need_pw = probe.returncode != 0
+            except Exception:
+                need_pw = True
+            if need_pw:
+                self.lbl_status.configure(text="Введите пароль sudo для установки")
+                self.log("Нажмите на поле пароля и введите пароль (экранная клавиатура).")
+                self._show_keyboard()
+                try:
+                    self.ent_pw.focus_set()
+                except Exception:
+                    pass
+                return
+        self._hide_keyboard()
         self.ent_pw.configure(state=tk.DISABLED)
         self.btn_start.configure(state=tk.DISABLED)
         self.prog.start(12)
@@ -317,10 +474,9 @@ class InstallWindow(tk.Toplevel):
             if sc.has_tool("sudo"):
                 ap = self._make_askpass(password)
                 env["SUDO_ASKPASS"] = ap
-                env["SOUNDCHECK_SUDO_PW"] = password
-                # sudo -A использует SUDO_ASKPASS; -S не нужен
+                # sudo -A использует SUDO_ASKPASS; пароль просится один раз
             elif sc.has_tool("pkexec"):
-                self.log("Внимание: pkexec покажет системный диалог (пароль не принимается).")
+                self.log("Внимание: pkexec может показать системный диалог (пароль не принимается).")
         self.pw_var.set("")
 
         def worker():
@@ -333,13 +489,10 @@ class InstallWindow(tk.Toplevel):
         threading.Thread(target=worker, daemon=True).start()
 
     def _run_install(self, env):
-        """Установка: пакеты через sudo -A (пароль уже в askpass), а шумодав —
-        через install_components(). Всё с выводом в журнал."""
-        def prog(msg, kind="info"):
-            self.q.put(("log", msg))
-
+        """Установка всех пакетов одним привилегированным вызовом (один пароль),
+        затем шумодав — без root."""
         missing = self.missing
-        # 1) Пакеты дистрибутива
+        # 1) Пакеты дистрибутива — все в одном списке
         pkg_names = []
         for c in missing:
             pkg = c.get("pkg")
@@ -349,28 +502,42 @@ class InstallWindow(tk.Toplevel):
                 pkg_names.append(pkg)
             elif isinstance(pkg, list):
                 pkg_names.extend(pkg)
+        pkg_names = list(dict.fromkeys(pkg_names))
         if pkg_names:
             cmd = sc.distro_pkg_cmd(pkg_names)
             if cmd:
+                base = cmd
                 if sc.has_tool("apt-get"):
-                    self.q.put(("log", "Обновление списков пакетов (apt-get update)…"))
-                    subprocess.run(["sudo", "-A", "apt-get", "update"],
-                                   env=env, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL)
-                self.q.put(("log", "Установка: " + " ".join(pkg_names)))
-                full = ["sudo", "-A", *cmd] if sc.has_tool("sudo") and os.geteuid() != 0 else cmd
-                pr = subprocess.Popen(full, shell=False, stdout=subprocess.PIPE,
-                                      stderr=subprocess.STDOUT, text=True,
-                                      bufsize=1, env=env)
-                self.proc = pr
-                for line in pr.stdout:
-                    line = line.rstrip()
-                    if line:
-                        self.q.put(("log", line))
-                pr.wait()
-                self.proc = None
-                self.q.put(("log", "Пакеты: код возврата %s" % pr.returncode))
-        # 2) Шумодав: пакеты/RNNoise с проверкой SHA-256
+                    # обновление списка пакетов и установка — одной командой
+                    base = ["sh", "-c",
+                            shlex.join(["apt-get", "update"]) + " && " + shlex.join(cmd)]
+                    self.q.put(("log", "Обновление списка пакетов и установка (одним вызовом)…"))
+                else:
+                    self.q.put(("log", "Установка пакетов (одним вызовом)…"))
+                self.q.put(("log", "Пакеты: " + " ".join(pkg_names)))
+                if os.geteuid() == 0:
+                    full = base
+                elif sc.has_tool("sudo"):
+                    full = (["sudo", "-A", *base] if env.get("SUDO_ASKPASS")
+                            else ["sudo", "-n", *base])
+                elif sc.has_tool("pkexec"):
+                    full = ["pkexec", *base]
+                else:
+                    self.q.put(("log", "Не найден sudo/pkexec — установка пакетов пропущена."))
+                    full = None
+                if full:
+                    pr = subprocess.Popen(full, shell=False, stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, text=True,
+                                          bufsize=1, env=env)
+                    self.proc = pr
+                    for line in pr.stdout:
+                        line = line.rstrip()
+                        if line:
+                            self.q.put(("log", line))
+                    pr.wait()
+                    self.proc = None
+                    self.q.put(("log", "Пакеты: код возврата %s" % pr.returncode))
+        # 2) Шумодав: проверка ссылок и загрузка RNNoise в пользовательский LADSPA
         plugins = sc.find_ladspa_plugins()
         if not (plugins["deepfilter"] or plugins["rnnoise"]):
             self.q.put(("log", "Шумодав: проверка ссылок на ресурсы…"))
@@ -383,7 +550,17 @@ class InstallWindow(tk.Toplevel):
         self.q.put(("log", "=== Готово: осталось неустановлено: %d ===" % len(after)))
         return {"missing_after": [c["id"] for c in after]}
 
+    def _notify_done_cb(self):
+        if self.on_done and not self._notified:
+            self._notified = True
+            try:
+                self.on_done()
+            except Exception:
+                pass
+
     def _poll_queue(self):
+        if self._closing:
+            return
         try:
             while True:
                 kind, payload = self.q.get_nowait()
@@ -391,32 +568,61 @@ class InstallWindow(tk.Toplevel):
                     self.log(payload)
                 elif kind == "done":
                     self.prog.stop()
-                    self.btn_start.configure(state=tk.NORMAL)
-                    self.ent_pw.configure(state=tk.NORMAL)
                     self._cleanup_askpass()
+                    self._install_finished = True
+                    self.btn_start.configure(state=tk.DISABLED)
+                    try:
+                        self.ent_pw.configure(state=tk.DISABLED)
+                    except Exception:
+                        pass
                     left = payload.get("missing_after") or []
                     if left:
-                        self.lbl_status.configure(text="Установлено частично: осталось %s" % ", ".join(left))
+                        self.lbl_status.configure(
+                            text="Установлено частично: осталось %s" % ", ".join(left))
+                        self.log("Не удалось установить: " + ", ".join(left))
+                        self._notify_done_cb()
                     else:
                         self.lbl_status.configure(text="Все компоненты установлены")
-                    if self.on_done:
-                        self.on_done()
+                        self.log("Все компоненты установлены. Окно закроется автоматически.")
+                        self._notify_done_cb()
+                        self.after(500, self._close)
                 elif kind == "error":
                     self.prog.stop()
-                    self.btn_start.configure(state=tk.NORMAL)
                     self._cleanup_askpass()
+                    self._install_finished = True
+                    self.btn_start.configure(state=tk.DISABLED)
+                    try:
+                        self.ent_pw.configure(state=tk.DISABLED)
+                    except Exception:
+                        pass
                     self.log("ОШИБКА: " + payload)
+                    self._notify_done_cb()
         except queue.Empty:
             pass
-        if self.winfo_exists():
-            self.after(100, self._poll_queue)
+        if not self._closing:
+            try:
+                if self.winfo_exists():
+                    self.after(100, self._poll_queue)
+            except tk.TclError:
+                pass
 
     def _close(self):
+        if self._closing:
+            return
+        self._closing = True
         try:
             self._cleanup_askpass()
         except Exception:
             pass
-        self.destroy()
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
 
 
 class SoundcheckGUI(tk.Tk):
