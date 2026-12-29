@@ -23,30 +23,24 @@
 
 ```mermaid
 flowchart LR
-    subgraph B["Браузер: страница, видео или вебинар"]
-        U["Userscript Soundcheck<br/>кнопка N / клавиша N"]
-        T["Tampermonkey<br/>GM_xmlhttpRequest"]
-        U --> T
-    end
+    U["Userscript Soundcheck<br/>кнопка N / клавиша N"]
+    T["Tampermonkey<br/>GM_xmlhttpRequest"]
+    BR["soundcheck.py --bridge --bridge-http<br/>127.0.0.1:8765-8770<br/>POST /cmd"]
+    CORE["Soundcheck: status / now / toggle /<br/>enable / disable / set_target"]
+    GUI["GUI / TUI / KDE-трей"]
+    EE["EasyEffects<br/>Autogain + Compressor + Limiter"]
+    PW["PipeWire / WirePlumber / ALSA"]
+    OUT["Динамики / наушники"]
 
-    subgraph S["Soundcheck: локально на ПК"]
-        BR["soundcheck.py --bridge --bridge-http<br/>127.0.0.1:8765–8770<br/>POST /cmd"]
-        CORE["Команды:<br/>status / now / toggle /<br/>enable / disable / set_target"]
-        GUI["GUI / TUI / KDE-трей"]
-        BR --> CORE
-        GUI --> CORE
-    end
-
-    subgraph A["Аудиотракт Linux"]
-        EE["EasyEffects<br/>Autogain → Compressor → Limiter"]
-        PW["PipeWire / WirePlumber / ALSA"]
-        OUT["Динамики / наушники"]
-        CORE --> EE --> PW --> OUT
-        CORE --> PW
-    end
-
+    U --> T
+    GUI --> CORE
     T -->|HTTP POST на localhost| BR
-    T -.->|резерв: файлы / FSA| BR
+    T -.->|резервный файловый канал| BR
+    BR --> CORE
+    CORE --> EE
+    CORE --> PW
+    EE --> PW
+    PW --> OUT
 ```
 
 Userscript в Tampermonkey показывает кнопку-подсказку на странице и реагирует
