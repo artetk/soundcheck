@@ -21,27 +21,7 @@
 
 ## Взаимодействие программы и браузера
 
-```mermaid
-flowchart LR
-    U["Userscript Soundcheck<br/>кнопка N / клавиша N"]
-    T["Tampermonkey<br/>GM_xmlhttpRequest"]
-    BR["soundcheck.py --bridge --bridge-http<br/>127.0.0.1:8765-8770<br/>POST /cmd"]
-    CORE["Soundcheck: status / now / toggle /<br/>enable / disable / set_target"]
-    GUI["GUI / TUI / KDE-трей"]
-    EE["EasyEffects<br/>Autogain + Compressor + Limiter"]
-    PW["PipeWire / WirePlumber / ALSA"]
-    OUT["Динамики / наушники"]
-
-    U --> T
-    GUI --> CORE
-    T -->|HTTP POST на localhost| BR
-    T -.->|резервный файловый канал| BR
-    BR --> CORE
-    CORE --> EE
-    CORE --> PW
-    EE --> PW
-    PW --> OUT
-```
+![Схема взаимодействия Soundcheck и браузера](browser-interaction.png)
 
 Userscript в Tampermonkey показывает кнопку-подсказку на странице и реагирует
 на клавишу **N**. Он отправляет команду на локальный HTTP-мост Soundcheck
