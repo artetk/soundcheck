@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Soundcheck — автоусиление вывода (HTTP-коннектор)
 // @namespace    soundcheck.local
-// @version      6.0.0
-// @description  Кнопка-подсказка в правом верхнем углу и клавиша N (вкл/выкл автоуровень — автоусиление звука Soundcheck). Основной канал — локальный HTTP-мост `soundcheck.py --bridge --bridge-http` (127.0.0.1:8765–8770, без загрузок файлов). Резерв: File System Access API (папка bridge) или GM_download. Требуется запущенный мост.
+// @version      6.1.0
+// @description  Кнопка-подсказка у верхнего правого угла видео и клавиша N (вкл/выкл автоуровень — автоусиление звука Soundcheck). Работает в полноэкранном режиме. Основной канал — локальный HTTP-мост `soundcheck.py --bridge --bridge-http` (127.0.0.1:8765–8770, без загрузок файлов). Резерв: File System Access API (папка bridge) или GM_download. Требуется запущенный мост.
 // @match        *://*/*
 // @noframes
 // @grant        GM_registerMenuCommand
@@ -295,11 +295,13 @@
     return sendViaDownload(cmd, extra);
   }
 
-  // ================= UI в правом верхнем углу ==============================
+  // ================= UI у верхнего правого угла видео ======================
   var ui = null;
+  var hostEl = null;
 
   function buildUI() {
     var host = document.createElement('div');
+    hostEl = host;
     host.id = 'sc-hint-host';
     host.style.cssText = 'all:initial;position:fixed;top:0;right:0;z-index:2147483647;';
     var shadow = host.attachShadow({ mode: 'open' });
@@ -424,6 +426,20 @@
         toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, 3500);
       },
       setVisible: function (v) { wrap.classList.toggle('hidden', !v); },
+      setAnchor: function (anchor) {
+        if (anchor && anchor.width >= 80 && anchor.height >= 60) {
+          var margin = 12;
+          var top = Math.round(anchor.top + margin);
+          var right = Math.round(window.innerWidth - anchor.right + margin);
+          top = Math.max(4, Math.min(top, window.innerHeight - 54));
+          right = Math.max(4, Math.min(right, window.innerWidth - 54));
+          wrap.style.top = top + 'px';
+          wrap.style.right = right + 'px';
+        } else {
+          wrap.style.top = '12px';
+          wrap.style.right = '12px';
+        }
+      },
       isHovered: function () { return wrap.matches(':hover'); },
       cancelHint: cancelHint,
       onToggle: null
@@ -439,6 +455,91 @@
   function getUI() {
     if (!ui) ui = buildUI();
     return ui;
+  }
+
+  function getFullscreenElement() {
+    return document.fullscreenElement || document.webkitFullscreenElement ||
+           document.mozFullScreenElement || document.msFullscreenElement || null;
+  }
+
+  function ensureHostPlacement() {
+    if (!hostEl) return;
+    var fs = getFullscreenElement();
+    var target = document.documentElement;
+    if (fs) {
+      // В fullscreen отображается только поддерево fullscreen-элемента.
+      // Если это контейнер плеера — переносим кнопку внутрь него.
+      target = fs;
+    }
+    try {
+      if (hostEl.parentNode !== target ||
+          !document.documentElement.contains(hostEl)) {
+        target.appendChild(hostEl);
+      }
+    } catch (e) {
+      try { document.documentElement.appendChild(hostEl); } catch (e2) { /* ignore */ }
+    }
+    hostEl.style.position = 'fixed';
+    hostEl.style.top = '0';
+    hostEl.style.right = '0';
+    hostEl.style.left = 'auto';
+    hostEl.style.bottom = 'auto';
+    hostEl.style.zIndex = '2147483647';
+  }
+
+  function getTargetVideo() {
+    var fs = getFullscreenElement();
+    var best = null, bestScore = -1;
+    try {
+      var vids = document.querySelectorAll('video');
+      for (var i = 0; i < vids.length; i++) {
+        var v = vids[i];
+        var r = v.getBoundingClientRect();
+        if (r.width < 80 || r.height < 60) continue;
+        if (r.bottom <= 0 || r.right <= 0 ||
+            r.top >= window.innerHeight || r.left >= window.innerWidth) continue;
+        var inFs = fs && (fs === v || (fs.contains && fs.contains(v)));
+        var score = r.width * r.height + (inFs ? 1e12 : 0) +
+                    (isPlayingVideo(v) ? 1e9 : 0);
+        if (score > bestScore) { bestScore = score; best = v; }
+      }
+    } catch (e) { /* ignore */ }
+    return best;
+  }
+
+  var positionScheduled = false;
+  function updateOverlayPosition() {
+    ensureHostPlacement();
+    var target = getTargetVideo();
+    var rect = null;
+    if (target) {
+      var r = target.getBoundingClientRect();
+      if (r.width >= 80 && r.height >= 60) rect = r;
+    }
+    var fs = getFullscreenElement();
+    if (!rect && fs && fs.getBoundingClientRect) {
+      var fr = fs.getBoundingClientRect();
+      if (fr.width >= 80 && fr.height >= 60) rect = fr;
+    }
+    if (typeof getUI === 'function') getUI().setAnchor(rect);
+  }
+
+  function schedulePosition() {
+    if (positionScheduled) return;
+    positionScheduled = true;
+    var raf = window.requestAnimationFrame || function (cb) { return setTimeout(cb, 16); };
+    raf(function () {
+      positionScheduled = false;
+      updateOverlayPosition();
+    });
+  }
+
+  function onFullscreenChange() {
+    ensureHostPlacement();
+    if (typeof onActivity === 'function') onActivity();
+    schedulePosition();
+    setTimeout(function () { ensureHostPlacement(); schedulePosition(); }, 120);
+    setTimeout(function () { ensureHostPlacement(); schedulePosition(); }, 400);
   }
 
   // ================= Действия ==============================================
@@ -688,14 +789,19 @@
     if (on) lastActivity = Date.now();
     if (!on && typeof getUI === 'function' && getUI().cancelHint) getUI().cancelHint();
     updateVisibility();
+    schedulePosition();
     if (on) scheduleHide();
   }
   function onActivity() {
     lastActivity = Date.now();
     updateVisibility();
+    schedulePosition();
     if (videoPlaying) scheduleHide();
   }
-  function refreshVideoState() { setVideoPlaying(anyVideoPlaying()); }
+  function refreshVideoState() {
+    setVideoPlaying(anyVideoPlaying());
+    schedulePosition();
+  }
 
   function bindVideo(el) {
     if (!el || el.__scBound) return;
@@ -703,6 +809,16 @@
     ['play', 'playing', 'pause', 'ended', 'emptied'].forEach(function (ev) {
       el.addEventListener(ev, refreshVideoState, true);
     });
+    ['timeupdate', 'loadedmetadata', 'loadeddata', 'resize'].forEach(function (ev) {
+      el.addEventListener(ev, schedulePosition, true);
+    });
+    try {
+      var RO = W.ResizeObserver || window.ResizeObserver;
+      if (typeof RO === 'function' && !el.__scRO) {
+        el.__scRO = new RO(schedulePosition);
+        el.__scRO.observe(el);
+      }
+    } catch (e) { /* ignore */ }
   }
   var scanTimer = null;
   function scanVideos() {
@@ -711,6 +827,7 @@
       for (var i = 0; i < vids.length; i++) bindVideo(vids[i]);
     } catch (e) { /* ignore */ }
     refreshVideoState();
+    schedulePosition();
   }
   function scheduleScan() {
     if (scanTimer) return;
@@ -720,6 +837,13 @@
   ['mousemove', 'mousedown', 'pointermove', 'wheel', 'scroll',
    'touchstart', 'keydown'].forEach(function (ev) {
     window.addEventListener(ev, onActivity, { capture: true, passive: true });
+  });
+  ['resize', 'scroll'].forEach(function (ev) {
+    window.addEventListener(ev, schedulePosition, { capture: true, passive: true });
+  });
+  ['fullscreenchange', 'webkitfullscreenchange',
+   'mozfullscreenchange', 'MSFullscreenChange'].forEach(function (ev) {
+    document.addEventListener(ev, onFullscreenChange, true);
   });
   window.addEventListener('playing', function (e) { bindVideo(e.target); refreshVideoState(); }, true);
   window.addEventListener('pause', refreshVideoState, true);
@@ -740,6 +864,8 @@
   var u = getUI();
   u.onToggle = function () { runAction('toggle'); };
   u.setVisible(false); // кнопка появляется только при воспроизведении видео
+  ensureHostPlacement();
+  schedulePosition();
   registerMenus();
   document.addEventListener('keydown', onKeyDown, true);
   scanVideos();
